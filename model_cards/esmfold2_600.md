@@ -339,7 +339,7 @@ identities and conversion details in `source-record.json`.
 - Runtime source identities: recorded in `source-record.json`
 - Official checkpoint: `biohub/ESMFold2-Experimental-Fast-base600M-step1500k`
 - Artifact source: `fast`
-- State transform: `identity`
+- State transform: `esmfold2_to_fastplms_v1`
 - Pinned upstreams: `biohub-esm`, `biohub-transformers`, `protein-ttt`
 - Release tiers: `check`, `compliance`, `structure`, `feature`, `artifact`, `benchmark`
 - Unresolved required file identities: `0`

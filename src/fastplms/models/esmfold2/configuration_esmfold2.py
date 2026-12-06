@@ -24,6 +24,10 @@ from typing import Any, TypeVar, cast
 from transformers.configuration_utils import PretrainedConfig
 
 from fastplms.attention import canonical_checkpoint_attention_backend
+from .esmfold2_checkpoint_layout import (
+    is_hf_esmfold2_config_dict,
+    normalize_hf_esmfold2_config_dict,
+)
 
 
 _ESMC_ATTENTION_IMPLEMENTATIONS = frozenset({"eager", "flex_attention", "sdpa"})
@@ -287,6 +291,8 @@ class ESMFold2Config(PretrainedConfig):
     has_no_defaults_at_init = True
 
     def __init__(self, **kwargs: Any) -> None:
+        if is_hf_esmfold2_config_dict(kwargs):
+            kwargs = normalize_hf_esmfold2_config_dict(kwargs)
         legacy_backend = normalize_esmc_attention_implementation(kwargs.get("esmc_attn_backend"))
         requested_backend = normalize_esmc_attention_implementation(
             kwargs.get("attn_implementation")

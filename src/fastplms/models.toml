@@ -455,8 +455,8 @@ vram_tier = "structure-6b"
 checkpoint_license = "MIT"
 hub_license = "mit"
 weights_publication_allowed = true
-state_transform = "identity"
-conversion_provenance = "Input: each pinned Biohub ESMFold2 checkpoint and its separately pinned ESMC checkpoint. Transformation: apply identity to preserve the folding checkpoint exactly, load its parameters in FP32 for CUDA BF16-autocast execution, retain canonical BF16 ESMC weights, and optionally rebuild exactly 80 ESMC attention output projections as transient Transformer Engine linears. Output: the corresponding pinned Synthyra ESMFold2 checkpoint plus its declared ESMC precision policy. Validation: release parity covers exact canonical state, learned projection, prepared features, and seeded BF16 folding; experimental FP8 validation covers strict unavailable-device behavior, the four 6B-backbone variants, and three BF16-to-FP8 reload cycles on the standard variant. Limitation: only the six manifest-listed ESMFold2 variants are supported; FP8 is experimental, applies only to inference-time ESMC execution, and requires direct CUDA loading with Transformer Engine availability."
+state_transform = "esmfold2_to_fastplms_v1"
+conversion_provenance = "Input: each pinned Biohub ESMFold2 checkpoint (ESMFold 2.1 for released 6B variants and pinned experimental checkpoints for Cutoff2025, 300M, and 600M) and its separately pinned ESMC checkpoint. Transformation: apply esmfold2_to_fastplms_v1 to map Biohub HF-layout ESMFold 2.1 non-ESMC tensors (dropping bundled esmc.* shards and re-packing split QKV/KV and conditioning projections) or retain native FastPLMs checkpoints unchanged, load folding parameters in FP32 for CUDA BF16-autocast execution with self-contained Triton kernels enabled by default in auto mode, retain canonical BF16 ESMC weights, and optionally rebuild exactly 80 ESMC attention output projections as transient Transformer Engine linears. Output: the corresponding pinned Synthyra ESMFold2 checkpoint plus its declared ESMC precision policy. Validation: release parity covers exact canonical state, learned projection, prepared features, and seeded BF16 folding; experimental FP8 validation covers strict unavailable-device behavior, the four 6B-backbone variants, and three BF16-to-FP8 reload cycles on the standard variant. Limitation: only the six manifest-listed ESMFold2 variants are supported; FP8 is experimental, applies only to inference-time ESMC execution, and requires direct CUDA loading with Transformer Engine availability."
 representative = "esmfold2"
 documentation = "docs/esmfold2.md"
 test_tiers = ["check", "compliance", "structure", "feature", "artifact", "benchmark"]
@@ -1234,11 +1234,12 @@ fast_files = [
   "config.json=git-sha1:67e81ff571f393f0b630cd5a22398bd84979c030",
   "model.safetensors=sha256:138fd4350d6892b81ce6be7ff9bf5a93ae9d4d3751f46a27438a3f9f0dcefa0e",
 ]
-official_repo = "biohub/ESMFold2"
-official_revision = "1ebf0e3481a5184eb6171d40615c79e384b48796"
+official_repo = "biohub/ESMFold2.1"
+official_revision = "3d5aa4942daeadab5a45d5485193e59848a62100"
 official_files = [
-  "config.json=git-sha1:0300c084b990b2bd600efd9f538aa5de27109fea",
-  "model.safetensors=sha256:138fd4350d6892b81ce6be7ff9bf5a93ae9d4d3751f46a27438a3f9f0dcefa0e",
+  "config.json=git-sha1:57fdee6abd0b902bef410f4566d3537fd3c6d41c",
+  "model.safetensors.index.json=git-sha1:8dbe0f5cad6fb060f83a1b441a323b3940fd5ac6",
+  "model-00001-of-00006.safetensors=sha256:14f888b5bce1e52b44865e46344116e11493fecf2ee4d3497d6588b1f80dfebb",
 ]
 
 [[models]]
@@ -1254,11 +1255,12 @@ fast_files = [
   "config.json=git-sha1:62ccca15a416a5dcbd02cd6ce161f432c7b4de58",
   "model.safetensors=sha256:60ca19f2898188beba92944365f7b909efd9c99212f5018af75cc47cd9a6184a",
 ]
-official_repo = "biohub/ESMFold2-Fast"
-official_revision = "b28d8ace5e05e61e5bec1e6820cfd3e221819d12"
+official_repo = "biohub/ESMFold2.1-Fast"
+official_revision = "73e24c78cc3e437bb9b151a80abd375f24030c60"
 official_files = [
-  "config.json=git-sha1:c0ca526090fa7f8342ee4666d56e7fe3a4b8cbb2",
-  "model.safetensors=sha256:60ca19f2898188beba92944365f7b909efd9c99212f5018af75cc47cd9a6184a",
+  "config.json=git-sha1:1bdabe6d2e4099e4c78f1c9fd9aa93cc95fc72f9",
+  "model.safetensors.index.json=git-sha1:32c1bf4d8d2e07e5445ecbd836dcaac35a086c04",
+  "model-00001-of-00006.safetensors=sha256:0ee46c157a7861514444247073ebca60dc6b28295255b1ab2359a1cfa35e42e8",
 ]
 
 [[models]]

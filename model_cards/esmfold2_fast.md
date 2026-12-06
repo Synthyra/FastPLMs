@@ -54,7 +54,7 @@ Set `verbose=False` to silence the folding progress display. This variant has an
 
 ## Model overview
 
-`Synthyra/ESMFold2-Fast` packages the `biohub/ESMFold2-Fast` checkpoint with
+`Synthyra/ESMFold2-Fast` packages the `biohub/ESMFold2.1-Fast` checkpoint with
 the FastPLMs runtime for Hugging Face Transformers. It accepts raw amino-acid
 sequences or typed molecular-complex specifications; low-level forward accepts
 prepared feature tensors.
@@ -338,9 +338,9 @@ identities and conversion details in `source-record.json`.
 - FastPLMs checkpoint: `Synthyra/ESMFold2-Fast`
 - Runtime revision: recorded separately in the built artifact and published commit
 - Runtime source identities: recorded in `source-record.json`
-- Official checkpoint: `biohub/ESMFold2-Fast`
+- Official checkpoint: `biohub/ESMFold2.1-Fast`
 - Artifact source: `fast`
-- State transform: `identity`
+- State transform: `esmfold2_to_fastplms_v1`
 - Pinned upstreams: `biohub-esm`, `biohub-transformers`, `protein-ttt`
 - Release tiers: `check`, `compliance`, `structure`, `feature`, `artifact`, `benchmark`
 - Unresolved required file identities: `0`

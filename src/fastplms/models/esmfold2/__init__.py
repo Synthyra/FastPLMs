@@ -8,6 +8,10 @@ from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
     from .configuration_esmfold2 import ESMFold2Config as ESMFold2Config
+    from .esmfold2_checkpoint_layout import (
+        DEFAULT_ESMFOLD2_FAST_MODEL_ID as DEFAULT_ESMFOLD2_FAST_MODEL_ID,
+        DEFAULT_ESMFOLD2_MODEL_ID as DEFAULT_ESMFOLD2_MODEL_ID,
+    )
     from .modeling_esmfold2 import ESMFold2Model as ESMFold2Model
     from .modeling_esmfold2 import ESMFold2Output as ESMFold2Output
     from .modeling_esmfold2_classification import (
@@ -22,6 +26,8 @@ if TYPE_CHECKING:
     from .reproducibility import seed_context as seed_context
 
 _EXPORT_MODULES = {
+    "DEFAULT_ESMFOLD2_FAST_MODEL_ID": ".esmfold2_checkpoint_layout",
+    "DEFAULT_ESMFOLD2_MODEL_ID": ".esmfold2_checkpoint_layout",
     "ESMFold2Config": ".configuration_esmfold2",
     "ESMFold2ExperimentalModel": ".modeling_esmfold2_experimental",
     "ESMFold2ExperimentalForSequenceClassification": ".modeling_esmfold2_classification",

@@ -379,15 +379,29 @@ def test_chunk_sizes_reach_every_trunk_the_confidence_head_and_the_alignment_enc
     assert [block.outer_product_mean._chunk_size for block in chunked.msa_encoder.blocks] == [2, 2]
 
 
-def test_kernel_backends_that_are_not_installed_are_refused_before_any_module_changes(model):
-    model.set_kernel_backend(None)
+def test_kernel_backends_that_are_not_installed_are_refused_before_any_module_changes(
+    model, monkeypatch: pytest.MonkeyPatch
+):
+    from fastplms.models.esmfold2 import modeling_esmfold2_common as common
 
+    assert model._kernel_backend == "auto"
+    model.set_kernel_backend(None)
     assert model._kernel_backend is None
-    with pytest.raises(RuntimeError, match="does not bundle"):
-        model.set_kernel_backend("fused")
+
+    monkeypatch.setattr(common, "TRITON_KERNELS_AVAILABLE", False)
+    for backend in ("fused", "fast"):
+        with pytest.raises(RuntimeError, match="requires Triton"):
+            model.set_kernel_backend(backend)
     with pytest.raises(ValueError, match="backend must be one of"):
         model.set_kernel_backend("nonsense")
     assert model._kernel_backend is None
+
+    model.set_kernel_backend("auto")
+    assert model._kernel_backend == "auto"
+    model.set_memory_mode("big")
+    assert model._memory_mode == "big"
+    model.set_memory_mode(None)
+    assert model._memory_mode is None
 
 
 def test_compiling_wraps_only_the_heavy_blocks_and_picks_dynamic_shapes_by_mode(monkeypatch):

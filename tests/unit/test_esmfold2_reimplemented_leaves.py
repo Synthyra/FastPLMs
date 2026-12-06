@@ -173,8 +173,11 @@ def test_unavailable_structure_kernel_backend_fails_before_dispatch(
 ) -> None:
     from fastplms.models.esmfold2 import modeling_esmfold2_common as common
 
-    with pytest.raises(RuntimeError, match="does not bundle"):
-        common.validate_kernel_backend("fused")
+    monkeypatch.setattr(common, "TRITON_KERNELS_AVAILABLE", False)
+    common.validate_kernel_backend("auto")
+    for backend in ("fused", "fast"):
+        with pytest.raises(RuntimeError, match="requires Triton"):
+            common.validate_kernel_backend(backend)
     monkeypatch.setattr(common, "CUE_AVAILABLE", False)
     with pytest.raises(
         RuntimeError,

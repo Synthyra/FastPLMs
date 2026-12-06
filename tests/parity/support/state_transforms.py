@@ -152,6 +152,16 @@ def _esmfold_meta_to_fastplms(state: State) -> dict[str, torch.Tensor]:
     return {**folding, **mapped_esm}  # (...) one tensor per parameter name, checkpoint-defined shapes
 
 
+def _esmfold2_to_fastplms(state: State) -> dict[str, torch.Tensor]:
+    """Map Biohub HF ESMFold2.1 tensors into native FastPLMs keys or pass native state through."""
+
+    from fastplms.models.esmfold2.esmfold2_checkpoint_layout import (
+        hf_esmfold2_state_dict_to_native,
+    )
+
+    return hf_esmfold2_state_dict_to_native(state)  # (...) checkpoint-defined shapes
+
+
 TRANSFORMS: dict[str, Transform] = {
     "identity": dict,  # a copy of the state, unchanged
     "esm2_hf_to_fastplms_v1": _esm2_fair_to_fastplms,
@@ -162,6 +172,7 @@ TRANSFORMS: dict[str, Transform] = {
     "dplm2_to_fastplms_v1": _drop_unused_rotary_position_table,
     "ankh_t5_to_fastplms_v1": dict,  # a copy of the state, unchanged
     "esmfold_meta_to_fastplms_v1": _esmfold_meta_to_fastplms,
+    "esmfold2_to_fastplms_v1": _esmfold2_to_fastplms,
 }
 
 
@@ -187,4 +198,8 @@ def transform_parameter_names(name: str, parameter_name: str) -> tuple[str, ...]
 def transform_preserves_aliases(name: str) -> bool:
     """Return whether the declared conversion retains source parameter aliases."""
 
-    return name not in {"dplm_to_fastplms_v1", "esm2_hf_to_fastplms_v1"}
+    return name not in {
+        "dplm_to_fastplms_v1",
+        "esm2_hf_to_fastplms_v1",
+        "esmfold2_to_fastplms_v1",
+    }

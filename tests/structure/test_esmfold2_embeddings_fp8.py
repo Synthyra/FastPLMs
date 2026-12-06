@@ -511,8 +511,8 @@ def test_fp8_variants_are_exactly_the_four_6b_sources() -> None:
         if spec.backbone_model is None
     }
     assert official_repositories == {
-        "biohub/ESMFold2",
-        "biohub/ESMFold2-Fast",
+        "biohub/ESMFold2.1",
+        "biohub/ESMFold2.1-Fast",
         "biohub/ESMFold2-Experimental-Cutoff2025",
         "biohub/ESMFold2-Experimental-Fast-Cutoff2025",
     }

@@ -386,8 +386,8 @@ Supported variants are restricted to:
 
 | Official checkpoint | Folding blocks | MSA conditioning | Confidence head in FastPLMs | Intended path |
 | --- | ---: | --- | --- | --- |
-| `biohub/ESMFold2` | 48 | Optional | Enabled | Full sequence or complex inference, including MSA-conditioned requests |
-| `biohub/ESMFold2-Fast` | 24 | None; MSA-derived inputs are rejected | Enabled | Inference-optimized single-sequence use |
+| `biohub/ESMFold2.1` | 48 | Optional | Enabled | Full sequence or complex inference, including MSA-conditioned requests |
+| `biohub/ESMFold2.1-Fast` | 24 | None; MSA-derived inputs are rejected | Enabled | Inference-optimized single-sequence use |
 | `biohub/ESMFold2-Experimental-Cutoff2025` | 48 | Optional | Enabled | Experimental-cutoff full inference, including MSA-conditioned requests |
 | `biohub/ESMFold2-Experimental-Fast-Cutoff2025` | 24 | None; MSA-derived inputs are rejected | Enabled | Experimental-cutoff, inference-optimized single-sequence use |
 | `biohub/ESMFold2-Experimental-Fast-base300M-step1500k` | 24 | None; MSA-derived inputs are rejected | Adapted and enabled; backbone `960 x 30` | Experimental single-sequence architecture; confidence evaluation complete; offline reload passed; full structure parity not established |

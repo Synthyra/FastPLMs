@@ -4,8 +4,8 @@ FastPLMs supports six Biohub ESMFold2 variants:
 
 | Official checkpoint | FastPLMs mirror | Folding blocks | MSA conditioning | Confidence head in FastPLMs | Inference evidence |
 | --- | --- | ---: | --- | --- | --- |
-| `biohub/ESMFold2` | `Synthyra/ESMFold2` | 48 | Optional; single-sequence and MSA-conditioned inference are supported | Enabled | Established family contract |
-| `biohub/ESMFold2-Fast` | `Synthyra/ESMFold2-Fast` | 24 | None; inference-optimized single-sequence conditioning | Enabled | Established family contract |
+| `biohub/ESMFold2.1` | `Synthyra/ESMFold2` | 48 | Optional; single-sequence and MSA-conditioned inference are supported | Enabled | Established family contract |
+| `biohub/ESMFold2.1-Fast` | `Synthyra/ESMFold2-Fast` | 24 | None; inference-optimized single-sequence conditioning | Enabled | Established family contract |
 | `biohub/ESMFold2-Experimental-Cutoff2025` | `Synthyra/ESMFold2-Experimental-Cutoff2025` | 48 | Optional; experimental full-checkpoint contract | Enabled | Experimental family contract |
 | `biohub/ESMFold2-Experimental-Fast-Cutoff2025` | `Synthyra/ESMFold2-Experimental-Fast-Cutoff2025` | 24 | None; experimental Fast single-sequence-conditioning contract | Enabled | Experimental family contract |
 | `biohub/ESMFold2-Experimental-Fast-base300M-step1500k` | `Synthyra/ESMFold2-300` | 24 | None; single-sequence conditioning | Adapted and enabled; backbone `960 x 30` | Confidence evaluation complete; offline reload passed; full structure parity not established |
@@ -147,6 +147,45 @@ an independent precision policy: its canonical BF16 weights may remain BF16 or
 be used to reconstruct the transient FP8 inference path without changing the
 folding checkpoint's FP32 storage. Only the ESMC-6B variants can reconstruct
 the transient FP8 path; base300M and base600M remain BF16-only for ESMC.
+
+Calling `ESMFold2Model.from_pretrained()` with no repository identifier loads
+`biohub/ESMFold2.1` directly. When loading a Biohub Hugging Face ESMFold 2.1
+repository (`biohub/ESMFold2.1` or `biohub/ESMFold2.1-Fast`), the loader reads
+`model.safetensors.index.json`, downloads only the shard containing folding
+parameters, skips bundled `esmc.*` shards and tensors, and translates keys into
+the native FastPLMs layout automatically. Native 2.0 checkpoints remain
+compatible on load.
+
+## Triton kernels and memory mode
+
+FastPLMs bundles self-contained pure-Python Triton kernels for pair updates,
+pair transitions, pair bias projection, sliding-window atom attention, and the
+diffusion token transformer. They require no external `esm` package and compile
+lazily on first CUDA inference call.
+
+| Kernel backend | Behavior | Requirements |
+| --- | --- | --- |
+| `"auto"` (default) | Activates `"fast"` Triton kernels (with sliding-window atom attention, `window_size=128`, matching official `flash-attn` and Triton inference) during `torch.no_grad()` CUDA inference and falls back to autograd-safe PyTorch when gradients are enabled, on CPU, or when Triton is unavailable. | None (Triton + CUDA for acceleration) |
+| `"fast"` | Enables fused Triton pair-stack, sliding-window atom attention (`window_size=128`), and token-transformer kernels. Fails closed if Triton is unavailable. | CUDA and Triton |
+| `"fused"` | Enables fused Triton pair-stack and pair-bias kernels while keeping reference PyTorch atom (`"dense"` or `"windowed"`) and token-transformer blocks. | CUDA and Triton |
+| `"cuequivariance"` | Routes triangle multiplicative updates through NVIDIA cuEquivariance. | CUDA 13 and `cueq` extras |
+| `None` | Reference PyTorch path. | None |
+
+```python
+model.set_kernel_backend("auto")  # default; applies to 6B, 300M, 600M, and Cutoff2025
+model.set_memory_mode("big")      # row-banded pair projections + ESMC CPU offload >= 1,500 residues
+```
+
+`apply_torch_compile()` switches `"auto"` to `None` before compiling blocks and
+raises if `"fused"` or `"fast"` was explicitly selected, because custom Triton
+kernels do not stack with `torch.compile`. Setting `ESMFOLD2_BF16_DIT_GEMM=1`
+opts into BF16 projections inside the `"fast"` token-transformer path.
+
+`set_memory_mode("big")` lowers single-GPU peak memory for long inputs by
+computing pair initialization, diffusion conditioning transitions, and the
+distogram head in 256-row bands, and offloading the ESMC backbone to CPU after
+feature extraction when the token count is at least 1,500. Pass
+`set_memory_mode(None)` to restore the default path.
 
 ## Atom attention and sampling caches
 

@@ -98,11 +98,20 @@ def test_the_triangle_update_gives_the_same_result_chunked_or_not_and_refuses_mi
     torch.testing.assert_close(chunked, whole, atol=1e-5, rtol=1e-5)
     update.set_kernel_backend(None)
     assert update._engine._use_kernels is False
-    for backend, reason in (("fused", "does not bundle"), ("cuequivariance", "requires cuequivariance_torch"), ("nonsense", "backend must be one of")):
-        if (backend == "cuequivariance" and common.CUE_AVAILABLE) or (backend == "fused" and common.TRITON_KERNELS_AVAILABLE):
+    for backend, reason in (
+        ("fused", "requires Triton"),
+        ("fast", "requires Triton"),
+        ("cuequivariance", "requires cuequivariance_torch"),
+        ("nonsense", "backend must be one of"),
+    ):
+        if (backend == "cuequivariance" and common.CUE_AVAILABLE) or (
+            backend in ("fused", "fast") and common.TRITON_KERNELS_AVAILABLE
+        ):
             continue
         with pytest.raises((RuntimeError, ValueError), match=reason):
             update.set_kernel_backend(backend)
+    assert update._engine._use_kernels is False
+    update.set_kernel_backend("auto")
     assert update._engine._use_kernels is False
 
 

@@ -23,7 +23,9 @@ ROOT = Path(__file__).resolve().parents[2]
 def test_every_manifest_state_transform_has_a_pure_implementation() -> None:
     registry = load_model_registry()
     declared = {family.state_transform for family in registry.families.values()}
-    assert declared == set(available_state_transforms())
+    available = set(available_state_transforms())
+    assert declared <= available
+    assert available - declared <= {"identity"}
 
 
 def test_conversion_tools_contain_no_hub_mutation_or_authentication_code() -> None:
@@ -323,6 +325,65 @@ def test_boltz2_transform_selects_only_the_declared_inference_core() -> None:
             {**source, "model.training_only.weight": torch.tensor([4.0])},
             expected_keys=expected,
         )
+
+
+def test_esmfold2_transform_maps_hf_layout_and_preserves_native_state() -> None:
+    from tests.parity.support.state_transforms import transform_state
+
+    source = {
+        "esmc.transformer.blocks.0.weight": torch.zeros(2, 2),
+        "language_model.layer_weights": torch.tensor([1.0, 2.0]),
+        "folding_trunk.layers.0.pair_transition.mlp.gate_up_proj.weight": torch.arange(
+            8, dtype=torch.float32
+        ).reshape(4, 2),
+        "structure_head.atom_encoder.layers.0.self_attn.q_proj.weight": torch.ones(2, 3),
+        "structure_head.atom_encoder.layers.0.self_attn.k_proj.weight": torch.full((2, 3), 2.0),
+        "structure_head.atom_encoder.layers.0.self_attn.v_proj.weight": torch.full((2, 3), 3.0),
+        "structure_head.token_transformer.layers.0.self_attn.k_proj.weight": torch.full((2, 3), 4.0),
+        "structure_head.token_transformer.layers.0.self_attn.v_proj.weight": torch.full((2, 3), 5.0),
+        "structure_head.conditioning.pair_transition_0.mlp.gate_up_proj.weight": torch.arange(
+            12, dtype=torch.float32
+        ).reshape(4, 3),
+    }
+    expected = transform_state("esmfold2_to_fastplms_v1", source)
+    transformed = apply_state_transform(
+        "esmfold2_to_fastplms_v1",
+        source,
+        expected_keys=expected,
+    )
+    assert_state_dict_equal(expected, transformed, context="ESMFold2.1 conversion")
+    assert "esmc.transformer.blocks.0.weight" not in transformed
+    assert torch.equal(
+        transformed[
+            "structure_head.diffusion_module.atom_encoder.atom_transformer.blocks.0.attn.Wqkv.weight"
+        ],
+        torch.cat(
+            [
+                source["structure_head.atom_encoder.layers.0.self_attn.q_proj.weight"],
+                source["structure_head.atom_encoder.layers.0.self_attn.k_proj.weight"],
+                source["structure_head.atom_encoder.layers.0.self_attn.v_proj.weight"],
+            ],
+            dim=0,
+        ),
+    )
+    assert torch.equal(
+        transformed[
+            "structure_head.diffusion_module.conditioning.z_transitions.0.a_proj.weight"
+        ],
+        source["structure_head.conditioning.pair_transition_0.mlp.gate_up_proj.weight"][:2],
+    )
+    assert torch.equal(
+        transformed[
+            "structure_head.diffusion_module.conditioning.z_transitions.0.b_proj.weight"
+        ],
+        source["structure_head.conditioning.pair_transition_0.mlp.gate_up_proj.weight"][2:],
+    )
+    canonical = apply_state_transform(
+        "esmfold2_to_fastplms_v1",
+        transformed,
+        expected_keys=transformed,
+    )
+    assert_state_dict_equal(transformed, canonical, context="ESMFold2 canonical idempotence")
 
 
 @pytest.mark.parametrize(

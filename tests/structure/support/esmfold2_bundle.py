@@ -540,6 +540,7 @@ def _load_candidate_model(
         dtype=torch.float32,
     )
     model = model.eval().to(device=device)
+    model.set_kernel_backend(None)
     model.reload_esmc(precision=precision, device=device)
     return model
 

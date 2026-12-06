@@ -1724,8 +1724,8 @@ def _validate_registry(
             "Synthyra/ESMFold2-600",
             "biohub/ESMFold2-Experimental-Fast-base600M-step1500k",
         ),
-        "esmfold2": ("Synthyra/ESMFold2", "biohub/ESMFold2"),
-        "esmfold2_fast": ("Synthyra/ESMFold2-Fast", "biohub/ESMFold2-Fast"),
+        "esmfold2": ("Synthyra/ESMFold2", "biohub/ESMFold2.1"),
+        "esmfold2_fast": ("Synthyra/ESMFold2-Fast", "biohub/ESMFold2.1-Fast"),
         "esmfold2_experimental_cutoff2025": (
             "Synthyra/ESMFold2-Experimental-Cutoff2025",
             "biohub/ESMFold2-Experimental-Cutoff2025",

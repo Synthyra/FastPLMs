@@ -22,6 +22,25 @@ from torch.utils.checkpoint import checkpoint
 from tqdm.auto import tqdm
 
 from .configuration_esmfold2 import ESMFold2Config
+from .esmfold2_kernels_diffusion import (
+    DiffusionKernelUnavailable as _DiffusionKernelUnavailable,
+    attention_shared_bias as _attention_shared_bias,
+    bf16_dit_gemm_enabled as _bf16_dit_gemm_enabled,
+    dit_adaln as _dit_adaln,
+    dit_gate_residual_adaln as _dit_gate_residual_adaln,
+    dit_swiglu as _dit_swiglu,
+    gated_residual_rms_adaln as _fused_gated_residual_rms_adaln,
+    rms_adaln as _fused_rms_adaln,
+    segment_mean_atom_to_token as _fused_segment_mean,
+    swa_attention as _fused_swa_attention,
+    swiglu_ffn as _fused_swiglu_ffn,
+)
+from .esmfold2_kernels_pair import (
+    TRITON_KERNELS_AVAILABLE,
+    fused_pair_bias as _fused_pair_bias,
+    fused_pair_transition_residual as _fused_pair_transition_residual,
+    triangle_multiplicative_update_with_residual as _fused_trimul_with_residual,
+)
 from .reproducibility import seed_context
 
 
@@ -47,18 +66,19 @@ try:
 except ImportError:
     _varlen_attn = None  # type: ignore[assignment]
 
-# Biohub ships optional source-built Triton helpers. FastPLMs does not bundle or
-# compile them; these placeholders retain checkpoint-compatible control flow
-# while the portable PyTorch path remains flat and self-contained.
-_fused_pair_bias = None
-_fused_trimul_with_residual = None
+# Self-contained Triton kernels live in esmfold2_kernels_pair.py and
+# esmfold2_kernels_diffusion.py and are imported lazily on first CUDA use.
 _FusedLNLinearSwiGLU = None
 _FusedDropoutResidual = None
-TRITON_KERNELS_AVAILABLE = False
 
+BACKEND_AUTO = "auto"
 BACKEND_FUSED = "fused"
+BACKEND_FAST = "fast"
 BACKEND_CUEQ = "cuequivariance"
-_VALID_BACKENDS = (None, BACKEND_FUSED, BACKEND_CUEQ)
+_VALID_BACKENDS = (None, BACKEND_AUTO, BACKEND_FUSED, BACKEND_FAST, BACKEND_CUEQ)
+MEMORY_MODE_BIG = "big"
+_VALID_MEMORY_MODES = (None, MEMORY_MODE_BIG)
+_ROW_BAND_SIZE = 256
 ATOM_ATTENTION_DENSE = "dense"
 ATOM_ATTENTION_WINDOWED = "windowed"
 _VALID_ATOM_ATTENTION = (ATOM_ATTENTION_DENSE, ATOM_ATTENTION_WINDOWED)
@@ -87,10 +107,9 @@ def validate_kernel_backend(backend: str | None) -> None:
 
     if backend not in _VALID_BACKENDS:
         raise ValueError(f"backend must be one of {_VALID_BACKENDS}, got {backend!r}")
-    if backend == BACKEND_FUSED and not TRITON_KERNELS_AVAILABLE:
+    if backend in (BACKEND_FUSED, BACKEND_FAST) and not TRITON_KERNELS_AVAILABLE:
         raise RuntimeError(
-            "backend='fused' is unavailable because FastPLMs does not bundle the "
-            "source-built ESMFold2 Triton kernels."
+            f"backend={backend!r} requires Triton to be installed in a CUDA environment."
         )
     if backend == BACKEND_CUEQ and not CUE_AVAILABLE:
         raise RuntimeError(
@@ -98,6 +117,19 @@ def validate_kernel_backend(backend: str | None) -> None:
             "cuequivariance_ops_torch runtime. Install FastPLMs with the "
             "'structure,cueq' extras on a supported Linux CUDA 13 host."
         )
+
+
+def validate_memory_mode(mode: str | None) -> None:
+    """Validate single-GPU ESMFold2 memory mode."""
+
+    if mode not in _VALID_MEMORY_MODES:
+        raise ValueError(f"memory mode must be one of {_VALID_MEMORY_MODES}, got {mode!r}")
+
+
+def row_bands(num_rows: int, band_size: int = _ROW_BAND_SIZE) -> list[tuple[int, int]]:
+    """Return half-open row-band slices ``[(lo, hi), ...]`` covering ``[0, num_rows)``."""
+
+    return [(lo, min(lo + band_size, num_rows)) for lo in range(0, num_rows, band_size)]
 
 
 def validate_atom_attention(mode: str) -> None:
@@ -163,14 +195,34 @@ def validate_prepared_auxiliary_inputs(
         )
 
 
+def _resolve_kernel_backend(module: nn.Module, tensor: Tensor) -> str | None:
+    """Resolve the effective execution backend for one module call."""
+
+    # tensor: (...)
+    requested = getattr(module, "_kernel_backend", None)
+    if requested is None:
+        return None
+    if requested == BACKEND_CUEQ:
+        return BACKEND_CUEQ if CUE_AVAILABLE else None
+    if not (TRITON_KERNELS_AVAILABLE and tensor.is_cuda and not torch.is_grad_enabled()):
+        return None
+    if requested == BACKEND_AUTO:
+        return BACKEND_FAST
+    return str(requested)
+
+
 def _fused_active(module: nn.Module, tensor: Tensor) -> bool:
-    """Return whether an optional fused implementation can handle this call."""
-    return (
-        TRITON_KERNELS_AVAILABLE
-        and getattr(module, "_kernel_backend", None) == BACKEND_FUSED
-        and not torch.is_grad_enabled()
-        and tensor.is_cuda
-    )
+    """Return whether fused Triton pair/bias kernels can execute this call."""
+
+    # tensor: (...)
+    return _resolve_kernel_backend(module, tensor) in (BACKEND_FUSED, BACKEND_FAST)
+
+
+def _fast_active(module: nn.Module, tensor: Tensor) -> bool:
+    """Return whether the full fast Triton path (pair + SWA atom + DiT) can execute."""
+
+    # tensor: (...)
+    return _resolve_kernel_backend(module, tensor) == BACKEND_FAST
 
 
 def _cueq_active(module: nn.Module) -> bool:
@@ -449,6 +501,9 @@ class InputsEmbedder(nn.Module):
             uid_rope_base_frequency=swa_cfg.uid_rope_base_frequency,
         )
 
+    def set_kernel_backend(self, backend: str | None) -> None:
+        self.atom_attention_encoder.set_kernel_backend(backend)
+
     def forward(
         self,
         aatype: Tensor,
@@ -565,6 +620,62 @@ class ResIdxAsymIdSymIdEntityIdEncoding(nn.Module):
         )  # (b, l, l, 2 * (2 * r + 2) + 1 + 2 * c + 2)
 
         return self.embed(feats)  # (b, l, l, d_pair)
+
+    def forward_rows(
+        self,
+        residue_index: Tensor,
+        asym_id: Tensor,
+        sym_id: Tensor,
+        entity_id: Tensor,
+        token_index: Tensor,
+        lo: int,
+        hi: int,
+    ) -> Tensor:
+        """Compute relative position encoding only for query rows ``[lo, hi)``."""
+
+        # Input IDs: (b, l); output row slice has width r_band = hi - lo.
+        r_bins = self.n_relative_residx_bins
+        c_bins = self.n_relative_chain_bins
+        bij_same_chain = asym_id[:, lo:hi].unsqueeze(2) == asym_id.unsqueeze(1)  # (b, r_band, l)
+        bij_same_residue = residue_index[:, lo:hi].unsqueeze(2) == residue_index.unsqueeze(1)  # (b, r_band, l)
+        bij_same_entity = entity_id[:, lo:hi].unsqueeze(2) == entity_id.unsqueeze(1)  # (b, r_band, l)
+
+        dij_residue = torch.clip(
+            residue_index[:, lo:hi].unsqueeze(2) - residue_index.unsqueeze(1) + r_bins,
+            0,
+            2 * r_bins,
+        )  # (b, r_band, l)
+        dij_residue = torch.where(bij_same_chain, dij_residue, 2 * r_bins + 1)  # (b, r_band, l)
+        aij_rel_pos = F.one_hot(dij_residue, 2 * r_bins + 2)  # (b, r_band, l, 2 * r_bins + 2)
+
+        dij_token = torch.clip(
+            token_index[:, lo:hi].unsqueeze(2) - token_index.unsqueeze(1) + r_bins,
+            0,
+            2 * r_bins,
+        )  # (b, r_band, l)
+        dij_token = torch.where(
+            bij_same_chain & bij_same_residue, dij_token, 2 * r_bins + 1
+        )  # (b, r_band, l)
+        aij_rel_token = F.one_hot(dij_token, 2 * r_bins + 2)  # (b, r_band, l, 2 * r_bins + 2)
+
+        dij_chain = torch.clip(
+            sym_id[:, lo:hi].unsqueeze(2) - sym_id.unsqueeze(1) + c_bins,
+            0,
+            2 * c_bins,
+        )  # (b, r_band, l)
+        dij_chain = torch.where(bij_same_chain, 2 * c_bins + 1, dij_chain)  # (b, r_band, l)
+        aij_rel_chain = F.one_hot(dij_chain, 2 * c_bins + 2)  # (b, r_band, l, 2 * c_bins + 2)
+
+        feats = torch.cat(
+            [
+                aij_rel_pos.float(),
+                aij_rel_token.float(),
+                bij_same_entity.float().unsqueeze(-1),
+                aij_rel_chain.float(),
+            ],
+            dim=-1,
+        )  # (b, r_band, l, n_features)
+        return self.embed(feats)  # (b, r_band, l, d_pair)
 
 
 # ===========================================================================
@@ -986,37 +1097,14 @@ class Transition(nn.Module):
         self._chunk_size = chunk_size
 
     def set_kernel_backend(self, backend: str | None) -> None:
-        """Install / uninstall FusedLNLinearSwiGLU (no cueq equivalent)."""
+        """Select the Transition kernel backend (Triton reads live weights without copying)."""
+
         validate_kernel_backend(backend)
         self._kernel_backend = backend
-        if backend == BACKEND_FUSED and TRITON_KERNELS_AVAILABLE:
-            assert _FusedLNLinearSwiGLU is not None
-            d_model = self.norm.normalized_shape[0]
-            d_inner = self.ffn.hidden_features
-            has_ln_bias = self.norm.bias is not None
-            device = self.ffn.w12.weight.device
-            dtype = self.ffn.w12.weight.dtype
-            fused = _FusedLNLinearSwiGLU(
-                d_model=d_model,
-                d_inner=d_inner,
-                has_ln_bias=has_ln_bias,
-                device=device,
-                dtype=dtype,
-            )
-            with torch.no_grad():
-                fused.LN_W.copy_(self.norm.weight)  # (d_model,)
-                if has_ln_bias:
-                    fused.LN_B.copy_(self.norm.bias)  # type: ignore[union-attr]
-                # FusedLNLinearSwiGLU.W12 is (d_model, 2*d_inner); transpose nn.Linear once.
-                fused.W12.copy_(self.ffn.w12.weight.t().contiguous())  # (d_model, 2 * d_inner)
-            self._fused_swiglu = fused.eval().requires_grad_(False)
-        else:
-            self._fused_swiglu = None
+        self._fused_swiglu = None
 
     def _can_use_fused_path(self, x: Tensor) -> bool:
-        return (
-            _fused_active(self, x) and self._fused_swiglu is not None and x.dtype == torch.bfloat16
-        )
+        return _fused_active(self, x) and x.dtype == torch.bfloat16
 
     def _swiglu_pre_w3(self, x_normed: Tensor) -> Tensor:
         """SwiGLU through silu(x1)*x2, before the final w3."""
@@ -1039,24 +1127,35 @@ class Transition(nn.Module):
         return out.view(x_shape)  # x.shape
 
     def forward(self, x: Tensor) -> Tensor:
-        # Inference-only fast path (addmm-fused residual + pre-alloc out)
-        #: diverges bit-exactly from ``x + ffn(norm(x))`` so we only use
-        # it when grad is disabled (binder-design / bit-exact tests run
-        # with grad on and need the reference path).
+        # Inference-only fast path (fused LN + w12 + SwiGLU + addmm residual):
+        # engages only when grad is disabled so binder-design and autograd
+        # callers remain on the reference path.
         # x: (b, l, ..., d_model); chunk width l_c <= _chunk_size.
         if not torch.is_grad_enabled() and self._can_use_fused_path(x):
-            fused = self._fused_swiglu
-            assert fused is not None
-            pre_w3 = fused
+            use_opt_core = _fast_active(self, x)
             if self._chunk_size is None or x.shape[1] <= self._chunk_size:
-                hidden = pre_w3(x)  # (b, l, ..., d_inner)
-                return self._addmm_residual(x, hidden)  # x.shape
+                return _fused_pair_transition_residual(
+                    x,
+                    self.ffn.w12.weight,
+                    self.ffn.w3.weight,
+                    self.norm.weight,
+                    self.norm.bias,
+                    eps=self.norm.eps,
+                    use_opt_core=use_opt_core,
+                )  # x.shape
             out = torch.empty_like(x)  # x.shape
             for s in range(0, x.shape[1], self._chunk_size):
                 e = min(s + self._chunk_size, x.shape[1])
                 sl = x[:, s:e]  # (b, l_c, ..., d_model)
-                hidden = pre_w3(sl)  # (b, l_c, ..., d_inner)
-                out[:, s:e] = self._addmm_residual(sl, hidden)  # (b, l_c, ..., d_model)
+                out[:, s:e] = _fused_pair_transition_residual(
+                    sl,
+                    self.ffn.w12.weight,
+                    self.ffn.w3.weight,
+                    self.norm.weight,
+                    self.norm.bias,
+                    eps=self.norm.eps,
+                    use_opt_core=use_opt_core,
+                )  # (b, l_c, ..., d_model)
             return out  # x.shape
         # Reference path: bit-exact with main: x + ffn(norm(x)).
         if self._chunk_size is None or x.shape[1] <= self._chunk_size:
@@ -1083,14 +1182,15 @@ class PairUpdateBlock(nn.Module):
         self.row_drop = DropoutResidual(0.0, batch_dim=1, use_fused_kernels=False)
 
     def set_kernel_backend(self, backend: str | None) -> None:
-        if backend not in _VALID_BACKENDS:
-            raise ValueError(f"backend must be one of {_VALID_BACKENDS}, got {backend!r}")
+        validate_kernel_backend(backend)
         self.tri_mul_out.set_kernel_backend(backend)
         self.tri_mul_in.set_kernel_backend(backend)
         self.pair_transition.set_kernel_backend(backend)
         self._kernel_backend = backend
         self.row_drop = DropoutResidual(
-            0.0, batch_dim=1, use_fused_kernels=(backend == BACKEND_FUSED)
+            0.0,
+            batch_dim=1,
+            use_fused_kernels=(backend in (BACKEND_AUTO, BACKEND_FUSED, BACKEND_FAST)),
         )
 
     def set_chunk_size(self, chunk_size: int | None) -> None:
@@ -1167,10 +1267,7 @@ class FoldingTrunk(nn.Module):
         # (its bwd kernel requires bf16). Other backends keep the input dtype.
         # pair: (b, l, l, d_pair); pair_attention_mask: (b, l, l) or None.
         orig_dtype = pair.dtype
-        fused_on = (
-            len(self.blocks) > 0
-            and getattr(self.blocks[0], "_kernel_backend", None) == BACKEND_FUSED
-        )
+        fused_on = len(self.blocks) > 0 and _fused_active(self.blocks[0], pair)
         if pair.is_cuda and fused_on and orig_dtype != torch.bfloat16:
             pair = pair.to(torch.bfloat16)  # (b, l, l, d_pair)
         for block in self.blocks:
@@ -1529,6 +1626,7 @@ class SWA3DRoPEAttention(nn.Module):
         self.scale = self.head_dim**-0.5
         self.half_window = half_window
         self._atom_attention = ATOM_ATTENTION_DENSE
+        self._kernel_backend: str | None = None
 
         self.Wqkv = nn.Linear(d_model, 3 * d_model, bias=False)
         self.out_proj = nn.Linear(d_model, d_model, bias=False)
@@ -1537,6 +1635,10 @@ class SWA3DRoPEAttention(nn.Module):
     def set_atom_attention(self, mode: str) -> None:
         validate_atom_attention(mode)
         self._atom_attention = mode
+
+    def set_kernel_backend(self, backend: str | None) -> None:
+        validate_kernel_backend(backend)
+        self._kernel_backend = backend
 
     def _windowed_attention(
         self, q: Tensor, k: Tensor, v: Tensor, attention_params: tuple[Any, ...]
@@ -1584,6 +1686,26 @@ class SWA3DRoPEAttention(nn.Module):
         # x: (b, a, d_model); h = n_heads, d_h = head_dim; r is rotary-pair count.
         batch_size, n_atoms = x.shape[:2]
         cos, sin = attention_params[0], attention_params[1]  # each (b, a, r)
+
+        if self._atom_attention == ATOM_ATTENTION_DENSE and _fast_active(self, x):
+            try:
+                seqlen = _prefix_seqlen(x, attention_params, None)  # (b,)
+                qkv = self.Wqkv(x)  # (b, a, 3 * d_model)
+                gate = self.gate_proj(x)  # (b, a, d_model)
+                qkvg = torch.cat([qkv, gate], dim=-1).contiguous()  # (b, a, 4 * d_model)
+                attended = _fused_swa_attention(
+                    qkvg,
+                    cos.contiguous(),
+                    sin.contiguous(),
+                    seqlen,
+                    self.n_heads,
+                    self.half_window,
+                    self.scale,
+                    out_dtype=qkvg.dtype,
+                )  # (b, a, d_model)
+                return self.out_proj(attended)  # (b, a, d_model)
+            except _DiffusionKernelUnavailable:
+                pass
 
         x_input = x  # (b, a, d_model)
         qkv = self.Wqkv(x)  # (b, a, 3 * d_model)
@@ -1633,6 +1755,44 @@ def _gated_residual_raw(x: Tensor, gate: Tensor, y: Tensor) -> Tensor:
     return x + gate * y  # broadcast(x.shape, gate.shape, y.shape)
 
 
+def _atom_fast_serves(module: nn.Module, x: Tensor) -> bool:
+    """Return whether fused FP32 SWA atom kernels can serve ``x``."""
+
+    # x: (b, a, d_atom)
+    return (
+        _fast_active(module, x)
+        and x.dtype is torch.float32
+        and not torch.is_autocast_enabled(x.device.type)
+    )
+
+
+def _prefix_seqlen(
+    x: Tensor,
+    attention_params: tuple[Any, ...],
+    inference_cache: dict[str, Any] | None,
+) -> Tensor:
+    """Return per-row valid atom counts, raising unless each row's valid atoms form a prefix."""
+
+    # x: (b, a, d_atom); returns seqlen: (b,) int32
+    batch_size, n_atoms = x.shape[:2]
+    if len(attention_params) <= 2:
+        return torch.full((batch_size,), n_atoms, dtype=torch.int32, device=x.device)  # (b,)
+    indices, cu_seqlens = attention_params[2], attention_params[3]
+    slot: dict[str, Any] = (
+        {} if inference_cache is None else inference_cache.setdefault("atom_seqlen", {})
+    )
+    if slot.get("indices") is not indices:
+        seqlen = cu_seqlens.diff().to(torch.int32)  # (b,)
+        prefix = torch.arange(n_atoms, device=x.device) < seqlen[:, None]  # (b, a)
+        is_prefix = torch.equal(prefix.flatten().nonzero().flatten(), indices)
+        slot.clear()
+        slot["indices"] = indices
+        slot["seqlen"] = seqlen if is_prefix else None
+    if slot["seqlen"] is None:
+        raise _DiffusionKernelUnavailable("Valid atoms are not a per-row prefix.")
+    return slot["seqlen"]  # (b,)
+
+
 class SWAAtomBlock(nn.Module):
     """adaLN-Zero + SWA attention + SwiGLU FFN.
 
@@ -1662,10 +1822,66 @@ class SWAAtomBlock(nn.Module):
         self._gated_residual = (
             torch.compile(_gated_residual_raw) if use_compile_fusions else _gated_residual_raw
         )
+        self._kernel_backend: str | None = None
 
-    def forward(self, x: Tensor, c_l: Tensor, attention_params: tuple) -> Tensor:
+    def set_kernel_backend(self, backend: str | None) -> None:
+        validate_kernel_backend(backend)
+        self._kernel_backend = backend
+        self.attn.set_kernel_backend(backend)
+
+    def _adaln_modulation_cached(
+        self, c_l: Tensor, inference_cache: dict[str, Any] | None
+    ) -> Tensor:
+        """Compute ``adaln_modulation(c_l)`` once per fold when ``c_l`` is step-invariant."""
+
+        # c_l: (b, d_atom) or (b, a, d_atom)
+        if inference_cache is None or torch.is_grad_enabled() or c_l.requires_grad:
+            return self.adaln_modulation(c_l)  # c_l.shape[:-1] + (6 * d_atom,)
+        slot: dict[str, Any] = inference_cache.setdefault("atom_adaln", {}).setdefault(self, {})
+        if slot.get("c_l") is not c_l:
+            slot.clear()
+            slot["c_l"] = c_l
+            slot["mod"] = self.adaln_modulation(c_l)  # c_l.shape[:-1] + (6 * d_atom,)
+        return slot["mod"]  # c_l.shape[:-1] + (6 * d_atom,)
+
+    def _bf16_ffn_weights(
+        self, inference_cache: dict[str, Any] | None
+    ) -> tuple[Tensor, Tensor]:
+        # returns (w_up, w_down) in bfloat16: (2 * d_hidden, d_atom), (d_atom, d_hidden)
+        slots: dict[nn.Module, tuple[Tensor, Tensor]] = (
+            {} if inference_cache is None else inference_cache.setdefault("atom_ffn_bf16", {})
+        )
+        if self not in slots:
+            slots[self] = (
+                self.ffn.w_up.weight.to(torch.bfloat16),
+                self.ffn.w_down.weight.to(torch.bfloat16),
+            )
+        return slots[self]  # (2 * d_hidden, d_atom), (d_atom, d_hidden)
+
+    def _qkvg_weights(
+        self, inference_cache: dict[str, Any] | None
+    ) -> tuple[Tensor, Tensor]:
+        # returns ([Wqkv; gate_proj], out_proj) in GEMM dtype: (4 * d_atom, d_atom), (d_atom, d_atom)
+        gemm_dtype = torch.bfloat16 if _bf16_dit_gemm_enabled() else torch.float32
+        slots: dict[tuple[nn.Module, torch.dtype], tuple[Tensor, Tensor]] = (
+            {} if inference_cache is None else inference_cache.setdefault("atom_qkvg", {})
+        )
+        if (self, gemm_dtype) not in slots:
+            slots[(self, gemm_dtype)] = (
+                torch.cat([self.attn.Wqkv.weight, self.attn.gate_proj.weight]).to(gemm_dtype),
+                self.attn.out_proj.weight.to(gemm_dtype),
+            )
+        return slots[(self, gemm_dtype)]  # (4 * d_atom, d_atom), (d_atom, d_atom)
+
+    def forward(
+        self,
+        x: Tensor,
+        c_l: Tensor,
+        attention_params: tuple[Any, ...],
+        inference_cache: dict[str, Any] | None = None,
+    ) -> Tensor:
         # x: (b, a, d_atom); c_l: (b, d_atom) or (b, a, d_atom).
-        mod = self.adaln_modulation(c_l)  # c_l.shape[:-1] + (6 * d_atom,)
+        mod = self._adaln_modulation_cached(c_l, inference_cache)  # c_l.shape[:-1] + (6 * d_atom,)
         if mod.dim() == 2:
             mod = mod.unsqueeze(1)  # (b, 1, 6 * d_atom)
         shift_a, scale_a, gate_a, shift_f, scale_f, gate_f = mod.chunk(6, dim=-1)  # each (b, 1 or a, d_atom)
@@ -1715,6 +1931,10 @@ class SWAAtomTransformer(nn.Module):
             ]
         )
 
+    def set_kernel_backend(self, backend: str | None) -> None:
+        for block in self.blocks:
+            cast(SWAAtomBlock, block).set_kernel_backend(backend)
+
     def _build_3d_rope(self, ref_pos: Tensor, ref_space_uid: Tensor) -> tuple[Tensor, Tensor]:
         return build_3d_rope(
             ref_pos=ref_pos,
@@ -1726,17 +1946,84 @@ class SWAAtomTransformer(nn.Module):
             uid_base_freq=self.uid_rope_base_frequency,
         )
 
+    def _fused_forward(
+        self,
+        x: Tensor,
+        c_l: Tensor,
+        attention_params: tuple[Any, ...],
+        inference_cache: dict[str, Any] | None,
+    ) -> Tensor:
+        """Execute all atom blocks through fused FP32 Triton kernels."""
+
+        # x: (b, a, d_atom); c_l: (b, a, d_atom)
+        seqlen = _prefix_seqlen(x, attention_params, inference_cache)  # (b,)
+        cos = attention_params[0].contiguous()  # (b, a, d_head / 2)
+        sin = attention_params[1].contiguous()  # (b, a, d_head / 2)
+        use_bf16 = _bf16_dit_gemm_enabled()
+        act_dtype = torch.bfloat16 if use_bf16 else torch.float32
+        pending: tuple[Tensor, Tensor] | None = None
+        for block in self.blocks:
+            blk = cast(SWAAtomBlock, block)
+            mod = blk._adaln_modulation_cached(c_l, inference_cache)  # (b, 1 or a, 6 * d_atom)
+            if mod.dim() == 2:
+                mod = mod.unsqueeze(1)  # (b, 1, 6 * d_atom)
+            shift_a, scale_a, gate_a, shift_f, scale_f, gate_f = mod.chunk(6, dim=-1)  # each (b, 1 or a, d_atom)
+            if pending is None:
+                xn = _fused_rms_adaln(x, scale_a, shift_a, out_dtype=act_dtype)  # (b, a, d_atom)
+            else:
+                x, xn = _fused_gated_residual_rms_adaln(
+                    x, pending[0], pending[1], scale_a, shift_a, out_dtype=act_dtype
+                )  # each (b, a, d_atom)
+            w_qkvg, w_out = blk._qkvg_weights(inference_cache)  # (4 * d_atom, d_atom), (d_atom, d_atom)
+            qkvg = F.linear(xn, w_qkvg).contiguous()  # (b, a, 4 * d_atom)
+            attended = _fused_swa_attention(
+                qkvg,
+                cos,
+                sin,
+                seqlen,
+                blk.attn.n_heads,
+                blk.attn.half_window,
+                blk.attn.scale,
+                out_dtype=act_dtype,
+            )  # (b, a, d_atom)
+            attn_out = F.linear(attended, w_out).float().contiguous()  # (b, a, d_atom)
+            x, xn = _fused_gated_residual_rms_adaln(
+                x, gate_a, attn_out, scale_f, shift_f, out_dtype=act_dtype
+            )  # each (b, a, d_atom)
+            w_up, w_down = (
+                blk._bf16_ffn_weights(inference_cache)
+                if use_bf16
+                else (blk.ffn.w_up.weight, blk.ffn.w_down.weight)
+            )
+            ffn_out = _fused_swiglu_ffn(xn, w_up, w_down).float().contiguous()  # (b, a, d_atom)
+            pending = (gate_f, ffn_out)
+        assert pending is not None
+        return _gated_residual_raw(x, pending[0], pending[1])  # (b, a, d_atom)
+
     def forward(
         self,
         q_l: Tensor,
         c_l: Tensor,
-        attention_params: tuple,
+        attention_params: tuple[Any, ...],
         return_intermediates: bool = False,
+        inference_cache: dict[str, Any] | None = None,
     ) -> Tensor | tuple[Tensor, list[Tensor]]:
         # q_l/c_l: (b, a, d_atom); each saved intermediate has the same shape.
+        if (
+            not return_intermediates
+            and len(self.blocks) > 0
+            and _atom_fast_serves(self.blocks[0], q_l)
+            and cast(SWAAtomBlock, self.blocks[0]).attn._atom_attention == ATOM_ATTENTION_DENSE
+        ):
+            try:
+                return self._fused_forward(q_l, c_l, attention_params, inference_cache)  # (b, a, d_atom)
+            except _DiffusionKernelUnavailable:
+                pass
         intermediates: list[Tensor] = []
         for block in self.blocks:
-            q_l = block(q_l, c_l, attention_params)  # (b, a, d_atom)
+            q_l = cast(SWAAtomBlock, block)(
+                q_l, c_l, attention_params, inference_cache=inference_cache
+            )  # (b, a, d_atom)
             if return_intermediates:
                 intermediates.append(q_l)
         if return_intermediates:
@@ -1819,6 +2106,9 @@ class ESMFold2AtomEncoder(nn.Module):
         out_dim = d_token if structure_prediction else d_token // 2
         self.atom_to_token_linear = nn.Linear(d_atom, out_dim, bias=False)
 
+    def set_kernel_backend(self, backend: str | None) -> None:
+        self.atom_transformer.set_kernel_backend(backend)
+
     def forward(
         self,
         ref_pos: Tensor,
@@ -1898,13 +2188,21 @@ class ESMFold2AtomEncoder(nn.Module):
             r_to_q = self.coords_linear(r_input)  # (bs, a, d_atom)
             q = q + r_to_q  # (bs, a, d_atom)
 
-        c = c.repeat_interleave(num_diffusion_samples, 0)  # (bs, a, d_atom)
+        if layer_cache is not None:
+            c_expanded = layer_cache.get("c_expanded")
+            if c_expanded is None:
+                c_expanded = c.repeat_interleave(num_diffusion_samples, 0)  # (bs, a, d_atom)
+                layer_cache["c_expanded"] = c_expanded
+            c = c_expanded  # (bs, a, d_atom)
+        else:
+            c = c.repeat_interleave(num_diffusion_samples, 0)  # (bs, a, d_atom)
 
         result = self.atom_transformer(
             q_l=q,
             c_l=c,
             attention_params=attention_params,
             return_intermediates=return_intermediates,
+            inference_cache=inference_cache,
         )
         if return_intermediates:
             q, intermediates = result  # q: (bs, a, d_atom); list of same-shaped tensors
@@ -1917,7 +2215,24 @@ class ESMFold2AtomEncoder(nn.Module):
             atom_to_token_exp = layer_cache["atom_to_token_exp"]  # (bs, a)
         else:
             atom_to_token_exp = atom_to_token.repeat_interleave(num_diffusion_samples, 0)  # (bs, a)
-        a = scatter_atom_to_token(q_to_a, atom_to_token_exp, n_tokens, atom_mask=mask_exp.bool())  # (bs, n_tokens, d_out)
+        atom_mask_bool = mask_exp.bool()  # (bs, a)
+        a: Tensor | None = None
+        if len(self.atom_transformer.blocks) > 0 and _atom_fast_serves(
+            self.atom_transformer.blocks[0], q_to_a
+        ):
+            try:
+                a = _fused_segment_mean(
+                    q_to_a.contiguous(),
+                    atom_to_token_exp.contiguous(),
+                    n_tokens,
+                    atom_mask_bool.contiguous(),
+                )  # (bs, n_tokens, d_out)
+            except _DiffusionKernelUnavailable:
+                a = None
+        if a is None:
+            a = scatter_atom_to_token(
+                q_to_a, atom_to_token_exp, n_tokens, atom_mask=atom_mask_bool
+            )  # (bs, n_tokens, d_out)
 
         return a, q, c, attention_params, intermediates  # a: (bs, l, d_out); q/c: (bs, a, d_atom); metadata tuple and intermediate list
 
@@ -1961,6 +2276,9 @@ class ESMFold2AtomDecoder(nn.Module):
         self.norm = nn.LayerNorm(d_atom)
         self.output_linear = nn.Linear(d_atom, XYZ_DIMS, bias=False)
 
+    def set_kernel_backend(self, backend: str | None) -> None:
+        self.atom_transformer.set_kernel_backend(backend)
+
     def forward(
         self,
         a_i: Tensor,
@@ -1971,6 +2289,7 @@ class ESMFold2AtomDecoder(nn.Module):
         atom_attention_mask: Tensor,
         num_diffusion_samples: int = 1,
         return_intermediates: bool = False,
+        inference_cache: dict[str, Any] | None = None,
     ) -> tuple[Tensor, list[Tensor]]:
         """Returns (r_update, intermediates)."""
         # a_i: (bs, l, d_token); q_l/c_l: (bs, a, d_atom); atom_to_token: (b, a); bs = b * samples.
@@ -1984,6 +2303,7 @@ class ESMFold2AtomDecoder(nn.Module):
             c_l=c_l,
             attention_params=p_lm,
             return_intermediates=return_intermediates,
+            inference_cache=inference_cache,
         )
         if return_intermediates:
             q_l, intermediates = result  # q_l: (bs, a, d_atom); list of same-shaped tensors
@@ -2039,16 +2359,65 @@ class AttentionPairBias(nn.Module):
         self._kernel_backend: str | None = None
 
     def set_kernel_backend(self, backend: str | None) -> None:
-        if backend not in _VALID_BACKENDS:
-            raise ValueError(f"backend must be one of {_VALID_BACKENDS}, got {backend!r}")
+        validate_kernel_backend(backend)
         self._kernel_backend = backend
 
-    def _is_zero_beta(self, beta: Tensor | float) -> bool:
+    def _shared_pair_bias(
+        self,
+        z: Tensor,
+        attention_mask: Tensor | None,
+        step_cache: dict[str, Tensor] | None,
+        *,
+        use_bf16: bool,
+    ) -> Tensor:
+        """Compute and cache per-input ``(b, h, l, l)`` pair bias for sample broadcasting."""
+
+        # z: (b, l, l, d_pair); attention_mask: (b or bs, l) or None
+        cache_key = "fast_shared_bf16" if use_bf16 else "fast_shared"
+        if step_cache is not None and cache_key in step_cache:
+            return step_cache[cache_key]  # (b, h, l, l)
+        z_bsz, n_queries = z.shape[0], z.shape[1]
+        if attention_mask is None:
+            mask = torch.ones(z_bsz, n_queries, device=z.device, dtype=torch.bool)  # (b, l)
+        elif attention_mask.shape[0] < z_bsz:
+            mask = attention_mask.repeat_interleave(
+                z_bsz // attention_mask.shape[0], dim=0
+            )  # (b, l)
+        elif attention_mask.shape[0] > z_bsz:
+            mask = attention_mask[:: attention_mask.shape[0] // z_bsz]  # (b, l)
+        else:
+            mask = attention_mask  # (b, l)
+        pair_norm_w = self.pair_norm.weight  # (d_pair,)
+        pair_norm_b = (
+            self.pair_norm.bias
+            if self.pair_norm.bias is not None
+            else torch.zeros_like(pair_norm_w)
+        )  # (d_pair,)
+        z_bf = z if z.dtype == torch.bfloat16 else z.to(torch.bfloat16)  # (b, l, l, d_pair)
+        bias = _fused_pair_bias(
+            z_bf,
+            mask,
+            self.pair_bias_proj.weight,
+            num_heads=self.num_heads,
+            pair_norm_w=pair_norm_w,
+            pair_norm_b=pair_norm_b,
+        )  # (b, h, l, l)
+        if not use_bf16:
+            bias = bias.float()  # (b, h, l, l)
+        if step_cache is not None:
+            step_cache[cache_key] = bias
+        return bias  # (b, h, l, l)
+
+    def _is_zero_beta(self, beta: Tensor | float | None) -> bool:
+        if beta is None:
+            return True
         if isinstance(beta, (int, float)):
             return beta == 0.0
-        return bool((beta == 0).all())
+        return bool((beta == 0).all().item())
 
-    def _can_use_fused_pair_bias(self, z: Tensor, n_queries: int, beta: Tensor | float) -> bool:
+    def _can_use_fused_pair_bias(
+        self, z: Tensor, n_queries: int, beta: Tensor | float | None
+    ) -> bool:
         return (
             _fused_active(self, z)
             and z.dim() == 4
@@ -2057,7 +2426,9 @@ class AttentionPairBias(nn.Module):
             and hasattr(self, "pair_norm")
         )
 
-    def _can_use_cueq_pair_bias(self, z: Tensor, n_queries: int, beta: Tensor | float) -> bool:
+    def _can_use_cueq_pair_bias(
+        self, z: Tensor, n_queries: int, beta: Tensor | float | None
+    ) -> bool:
         return (
             _cueq_active(self)
             and n_queries > 750
@@ -2116,31 +2487,37 @@ class AttentionPairBias(nn.Module):
             attention_mask = attention_mask.repeat_interleave(num_diffusion_samples, dim=0)  # (bs, l)
 
         if use_fused_kernel:
-            kernel_mask = (
-                attention_mask
-                if attention_mask is not None
-                else torch.ones(bsz, n_queries, device=a.device, dtype=torch.bool)
-            )  # (bs, l)
-            pair_norm_w = self.pair_norm.weight  # (d_pair,)
-            pair_norm_b = (
-                self.pair_norm.bias
-                if self.pair_norm.bias is not None
-                else torch.zeros_like(pair_norm_w)
-            )  # (d_pair,)
-            z_bf = z if z.dtype == torch.bfloat16 else z.to(torch.bfloat16)  # (bs, l, l, d_pair)
-            bias = _fused_pair_bias(  # type: ignore[misc]
-                z_bf,
-                kernel_mask,
-                self.pair_bias_proj.weight,
-                num_heads=self.num_heads,
-                pair_norm_w=pair_norm_w,
-                pair_norm_b=pair_norm_b,
-            )  # bias: (bs, h, l, l)
             q_bhqd = q.transpose(1, 2)  # (bs, h, l, d_h)
             k_bhqd = k.transpose(1, 2)  # (bs, h, l, d_h)
             v_bhqd = v.transpose(1, 2)  # (bs, h, l, d_h)
+            fused_cache_key = f"fused_pair_bias_{q_bhqd.dtype}"
+            attn_bias = None if step_cache is None else step_cache.get(fused_cache_key)
+            if attn_bias is None:
+                kernel_mask = (
+                    attention_mask
+                    if attention_mask is not None
+                    else torch.ones(bsz, n_queries, device=a.device, dtype=torch.bool)
+                )  # (bs, l)
+                pair_norm_w = self.pair_norm.weight  # (d_pair,)
+                pair_norm_b = (
+                    self.pair_norm.bias
+                    if self.pair_norm.bias is not None
+                    else torch.zeros_like(pair_norm_w)
+                )  # (d_pair,)
+                z_bf = z if z.dtype == torch.bfloat16 else z.to(torch.bfloat16)  # (bs, l, l, d_pair)
+                bias = _fused_pair_bias(
+                    z_bf,
+                    kernel_mask,
+                    self.pair_bias_proj.weight,
+                    num_heads=self.num_heads,
+                    pair_norm_w=pair_norm_w,
+                    pair_norm_b=pair_norm_b,
+                )  # (bs, h, l, l)
+                attn_bias = bias.to(q_bhqd.dtype)  # (bs, h, l, l)
+                if step_cache is not None:
+                    step_cache[fused_cache_key] = attn_bias
             attn_out = F.scaled_dot_product_attention(
-                q_bhqd, k_bhqd, v_bhqd, attn_mask=bias.to(q_bhqd.dtype)
+                q_bhqd, k_bhqd, v_bhqd, attn_mask=attn_bias
             )  # (bs, h, l, d_h)
             g = torch.sigmoid(self.g_proj(x)).view(bsz, n_queries, self.num_heads, self.head_dim)  # (bs, l, h, d_h)
             ctx = g * attn_out.transpose(1, 2)  # (bs, l, h, d_h)
@@ -2294,6 +2671,162 @@ class DiffusionTransformer(nn.Module):
         for attn in self.attn_blocks:
             cast(AttentionPairBias, attn).set_kernel_backend(backend)
 
+    def fast_step_active(self, a: Tensor) -> bool:
+        """Return whether the fused FP32 DiT path can serve this denoising step."""
+
+        # a: (bs, l, d_model)
+        if not TRITON_KERNELS_AVAILABLE or len(self.attn_blocks) == 0:
+            return False
+        first = cast(AttentionPairBias, self.attn_blocks[0])
+        return (
+            _fast_active(first, a)
+            and a.dtype is torch.float32
+            and not torch.is_autocast_enabled(a.device.type)
+            and hasattr(first, "adaln")
+        )
+
+    def _packed_weights(
+        self, inference_cache: dict[str, Any] | None, *, use_bf16: bool
+    ) -> dict[str, Any]:
+        """Pack conditioning and QKVG weights once per fold inside ``inference_cache``."""
+
+        cache_key = (self, use_bf16)
+        if inference_cache is not None and cache_key in inference_cache.get("dit_packed", {}):
+            return cast(dict[str, Any], inference_cache["dit_packed"][cache_key])
+        cs_w: list[Tensor] = []
+        cs_b: list[Tensor] = []
+        og_w: list[Tensor] = []
+        og_b: list[Tensor] = []
+        qkvg_w: list[Tensor] = []
+        qkvg_b: list[Tensor] = []
+        for attn_m, trans_m in zip(self.attn_blocks, self.transition_blocks, strict=True):
+            attn = cast(AttentionPairBias, attn_m)
+            trans = cast(ConditionedTransitionBlock, trans_m)
+            for ln in (attn.adaln, trans.adaln):
+                scale = ln.s_scale[None, :]  # (1, d_cond)
+                cs_w.extend((ln.s_gate.weight * scale, ln.s_shift.weight * scale))
+                cs_b.extend((ln.s_gate.bias, torch.zeros_like(ln.s_gate.bias)))
+            og_w.extend((attn.out_gate.weight, trans.output_gate.weight))
+            og_b.extend((attn.out_gate.bias, trans.output_gate.bias))
+            qkvg_w.append(
+                torch.cat([attn.q_proj.weight, attn.kv_proj.weight, attn.g_proj.weight], dim=0)
+            )
+            q_bias = attn.q_proj.bias  # (d_model,)
+            qkvg_b.append(torch.cat([q_bias, q_bias.new_zeros(3 * q_bias.shape[0])], dim=0))
+        packed: dict[str, Any] = {
+            "cs_w": torch.cat(cs_w, dim=0),
+            "cs_b": torch.cat(cs_b, dim=0),
+            "og_w": torch.cat(og_w, dim=0),
+            "og_b": torch.cat(og_b, dim=0),
+            "qkvg_w": qkvg_w,
+            "qkvg_b": qkvg_b,
+        }
+        if use_bf16:
+            bf = torch.bfloat16
+            packed["qkvg_w_b"] = [tensor.to(bf) for tensor in qkvg_w]
+            packed["qkvg_b_b"] = [tensor.to(bf) for tensor in qkvg_b]
+            packed["out_w_b"] = [
+                cast(AttentionPairBias, blk).out_proj.weight.to(bf) for blk in self.attn_blocks
+            ]
+            packed["swish_w_b"] = [
+                cast(ConditionedTransitionBlock, blk).lin_swish.weight.to(bf)
+                for blk in self.transition_blocks
+            ]
+            packed["lin_out_w_b"] = [
+                cast(ConditionedTransitionBlock, blk).lin_out.weight.to(bf)
+                for blk in self.transition_blocks
+            ]
+        if inference_cache is not None:
+            inference_cache.setdefault("dit_packed", {})[cache_key] = packed
+        return packed
+
+    def _forward_fast(
+        self,
+        a: Tensor,
+        s: Tensor,
+        z: Tensor,
+        attention_mask: Tensor | None,
+        block_caches: dict[int, dict[str, Tensor]] | None,
+        inference_cache: dict[str, Any] | None,
+    ) -> Tensor:
+        """Run all DiT blocks through packed GEMMs and fused FP32 Triton kernels."""
+
+        # a: (bs, l, d); s: (b or bs, l, d); z: (b, l, l, d_pair)
+        bsz, seq_len, width = a.shape
+        first = cast(AttentionPairBias, self.attn_blocks[0])
+        eps = first.adaln.eps
+        use_bf16 = _bf16_dit_gemm_enabled()
+        packed = self._packed_weights(inference_cache, use_bf16=use_bf16)
+
+        s_rows = s.reshape(-1, width)  # (b_cond * l, d)
+        cs = F.linear(
+            F.layer_norm(s_rows, (width,), None, None, eps), packed["cs_w"], packed["cs_b"]
+        )  # (b_cond * l, 4 * n_blocks * d)
+        og = F.linear(s_rows, packed["og_w"], packed["og_b"])  # (b_cond * l, 2 * n_blocks * d)
+
+        act_dtype = torch.bfloat16 if use_bf16 else None
+        x = a.reshape(bsz * seq_len, width).contiguous().clone()  # (bs * l, d)
+        x_in = _dit_adaln(x, cs[:, :width], cs[:, width : 2 * width], seq_len, eps, out_dtype=act_dtype)  # (bs * l, d)
+        n_blocks = len(self.attn_blocks)
+        for block_idx, (attn_m, trans_m) in enumerate(
+            zip(self.attn_blocks, self.transition_blocks, strict=True)
+        ):
+            attn = cast(AttentionPairBias, attn_m)
+            trans = cast(ConditionedTransitionBlock, trans_m)
+            c0 = 4 * width * block_idx
+            g0 = 2 * width * block_idx
+            step_cache = (
+                None if block_caches is None else block_caches.setdefault(block_idx, {})
+            )
+            if use_bf16:
+                qkvg = F.linear(x_in, packed["qkvg_w_b"][block_idx], packed["qkvg_b_b"][block_idx])  # (bs * l, 4 * d)
+            else:
+                qkvg = F.linear(x_in, packed["qkvg_w"][block_idx], packed["qkvg_b"][block_idx])  # (bs * l, 4 * d)
+            q, k, v, g = qkvg.view(bsz, seq_len, 4 * width).split(width, dim=-1)  # each (bs, l, d)
+            shared_bias = attn._shared_pair_bias(
+                z, attention_mask, step_cache, use_bf16=use_bf16
+            )  # (b, h, l, l)
+            ctx = _attention_shared_bias(q, k, v, shared_bias, attn.num_heads)  # (bs, l, d)
+            gated = (torch.sigmoid(g) * ctx).reshape(-1, width)  # (bs * l, d)
+            attn_out = (
+                F.linear(gated, packed["out_w_b"][block_idx])
+                if use_bf16
+                else F.linear(gated, attn.out_proj.weight)
+            )  # (bs * l, d)
+            x, x_in_next = _dit_gate_residual_adaln(
+                x,
+                attn_out.contiguous(),
+                og[:, g0 : g0 + width],
+                seq_len,
+                eps,
+                cs[:, c0 + 2 * width : c0 + 3 * width],
+                cs[:, c0 + 3 * width : c0 + 4 * width],
+                out_dtype=act_dtype,
+            )  # (bs * l, d), (bs * l, d)
+            assert x_in_next is not None
+
+            if use_bf16:
+                hidden = _dit_swiglu(F.linear(x_in_next, packed["swish_w_b"][block_idx]).contiguous())  # (bs * l, d_hidden)
+                trans_out = F.linear(hidden, packed["lin_out_w_b"][block_idx])  # (bs * l, d)
+            else:
+                hidden = _dit_swiglu(F.linear(x_in_next, trans.lin_swish.weight).contiguous())  # (bs * l, d_hidden)
+                trans_out = F.linear(hidden, trans.lin_out.weight)  # (bs * l, d)
+            next_c = c0 + 4 * width
+            is_last = block_idx + 1 == n_blocks
+            x, x_in_opt = _dit_gate_residual_adaln(
+                x,
+                trans_out.contiguous(),
+                og[:, g0 + width : g0 + 2 * width],
+                seq_len,
+                eps,
+                None if is_last else cs[:, next_c : next_c + width],
+                None if is_last else cs[:, next_c + width : next_c + 2 * width],
+                out_dtype=act_dtype,
+            )  # (bs * l, d), (bs * l, d) or None
+            if x_in_opt is not None:
+                x_in = x_in_opt  # (bs * l, d)
+        return x.view(bsz, seq_len, width)  # (bs, l, d)
+
     def forward(
         self,
         a: Tensor,
@@ -2310,11 +2843,31 @@ class DiffusionTransformer(nn.Module):
         ``inference_cache`` must span only calls that share ``z``, as one
         ``sample`` call does; each block then keeps its pair bias across steps.
         """
-        # a: (bs, l, d_model); s: (bs, l, d_cond) or None; z follows AttentionPairBias contract.
-        intermediates: list[Tensor] = []
+        # a: (bs, l, d_model); s: (b or bs, l, d_cond) or None; z follows AttentionPairBias contract.
         block_caches: dict[int, dict[str, Tensor]] | None = None
         if inference_cache is not None:
             block_caches = inference_cache.setdefault("token_pair_bias", {})
+
+        if (
+            s is not None
+            and not return_intermediates
+            and self.fast_step_active(a)
+            and cast(AttentionPairBias, self.attn_blocks[0])._can_use_fused_pair_bias(
+                z, a.shape[1], beta
+            )
+        ):
+            try:
+                return (
+                    self._forward_fast(a, s, z, attention_mask, block_caches, inference_cache),
+                    [],
+                )  # (bs, l, d_model), empty list
+            except _DiffusionKernelUnavailable:
+                pass
+
+        if s is not None and s.shape[0] != a.shape[0]:
+            s = s.repeat_interleave(a.shape[0] // s.shape[0], dim=0)  # (bs, l, d_cond)
+
+        intermediates: list[Tensor] = []
         x = a  # (bs, l, d_model)
         for block_index, (attn, transition) in enumerate(
             zip(self.attn_blocks, self.transition_blocks, strict=True)
@@ -2373,6 +2926,33 @@ class DiffusionConditioning(nn.Module):
         self.s_transitions = nn.ModuleList(
             [TransitionLayer(c_s, n=transition_multiplier, eps=layer_norm_eps) for _ in range(2)]
         )
+        self._memory_mode: str | None = None
+
+    def set_memory_mode(self, mode: str | None) -> None:
+        validate_memory_mode(mode)
+        self._memory_mode = mode
+
+    def _z_band(self, z_trunk: Tensor, z_rel: Tensor) -> Tensor:
+        # z_trunk, z_rel: (b, r_band, l, c_z)
+        z_cat = torch.cat([z_trunk.to(dtype=torch.float32), z_rel.to(dtype=torch.float32)], dim=-1)  # (b, r_band, l, 2 * c_z)
+        z_proj = self.z_proj(self.z_input_norm(z_cat))  # (b, r_band, l, c_z)
+        with torch.autocast(device_type="cuda", dtype=torch.bfloat16, enabled=z_proj.is_cuda):
+            for block in self.z_transitions:
+                z_proj = z_proj + block(z_proj)  # (b, r_band, l, c_z)
+        return z_proj  # (b, r_band, l, c_z)
+
+    def _z_conditioning(self, z_trunk: Tensor, relative_position_encoding: Tensor) -> Tensor:
+        # z_trunk, relative_position_encoding: (b, l, l, c_z)
+        if self._memory_mode != MEMORY_MODE_BIG:
+            return self._z_band(z_trunk, relative_position_encoding)  # (b, l, l, c_z)
+        out = torch.empty(
+            (*z_trunk.shape[:-1], self.c_z), dtype=torch.float32, device=z_trunk.device
+        )  # (b, l, l, c_z)
+        for lo, hi in row_bands(z_trunk.shape[1]):
+            out[:, lo:hi] = self._z_band(
+                z_trunk[:, lo:hi], relative_position_encoding[:, lo:hi]
+            )  # (b, r_band, l, c_z)
+        return out  # (b, l, l, c_z)
 
     def forward(
         self,
@@ -2384,47 +2964,50 @@ class DiffusionConditioning(nn.Module):
         sigma_data: float | None = None,
         num_diffusion_samples: int = 1,
         inference_cache: dict[str, Tensor] | None = None,
+        share_s_across_samples: bool = False,
     ) -> tuple[Tensor, Tensor]:
         # z_trunk/relative_position_encoding: (b, l, l, c_z); s_inputs: (b or bs, l, c_s_inputs); bs = b * samples.
         sigma = self.sigma_data if sigma_data is None else float(sigma_data)
         base_batch = z_trunk.shape[0]
-        target_batch = base_batch * num_diffusion_samples
+        target_batch = base_batch if share_s_across_samples else base_batch * num_diffusion_samples
 
         # z conditioning (cached across diffusion steps: independent of t_hat)
         if inference_cache is not None and "z" in inference_cache:
             z = inference_cache["z"]  # (b, l, l, c_z)
         else:
-            z_rel = relative_position_encoding.to(dtype=torch.float32)  # (b, l, l, c_z)
-            z = torch.cat([z_trunk.to(dtype=torch.float32), z_rel], dim=-1)  # (b, l, l, 2 * c_z)
-            z = self.z_proj(self.z_input_norm(z))  # (b, l, l, c_z)
-            with torch.autocast(device_type="cuda", dtype=torch.bfloat16):
-                for block in self.z_transitions:
-                    z = z + block(z)  # (b, l, l, c_z)
+            z = self._z_conditioning(z_trunk, relative_position_encoding)  # (b, l, l, c_z)
             if inference_cache is not None:
                 inference_cache["z"] = z  # (b, l, l, c_z)
 
         # s conditioning
         s_inputs_eff = s_inputs  # (b or bs, l, c_s_inputs)
         if s_inputs_eff.shape[0] != target_batch:
-            s_inputs_eff = s_inputs_eff.repeat_interleave(num_diffusion_samples, 0)  # (bs, l, c_s_inputs)
+            if s_inputs_eff.shape[0] < target_batch:
+                s_inputs_eff = s_inputs_eff.repeat_interleave(
+                    target_batch // s_inputs_eff.shape[0], 0
+                )  # (target_batch, l, c_s_inputs)
+            else:
+                s_inputs_eff = s_inputs_eff[:: s_inputs_eff.shape[0] // target_batch]  # (target_batch, l, c_s_inputs)
 
-        s = self.s_proj(self.s_input_norm(s_inputs_eff.to(dtype=torch.float32)))  # (bs, l, c_s)
+        s = self.s_proj(self.s_input_norm(s_inputs_eff.to(dtype=torch.float32)))  # (target_batch, l, c_s)
 
         # Noise embedding
         t = torch.as_tensor(t_hat, dtype=torch.float32, device=s.device).reshape(-1)  # (t_hat.numel(),)
         if t.numel() == 1:
-            t = t.expand(target_batch)  # (bs,)
-        elif t.shape[0] != target_batch:
-            t = t.repeat_interleave(num_diffusion_samples, 0)  # (bs,)
-        t_noise = 0.25 * torch.log((t / sigma).clamp(min=1e-20))  # (bs,)
-        n = self.fourier(t_noise)  # (bs, fourier_dim)
-        n = self.noise_proj(self.noise_norm(n))  # (bs, c_s)
-        s = s + n.unsqueeze(1)  # (bs, l, c_s)
+            t = t.expand(target_batch)  # (target_batch,)
+        elif t.shape[0] < target_batch:
+            t = t.repeat_interleave(target_batch // t.shape[0], 0)  # (target_batch,)
+        elif t.shape[0] > target_batch:
+            t = t[:: t.shape[0] // target_batch]  # (target_batch,)
+        t_noise = 0.25 * torch.log((t / sigma).clamp(min=1e-20))  # (target_batch,)
+        n = self.fourier(t_noise)  # (target_batch, fourier_dim)
+        n = self.noise_proj(self.noise_norm(n))  # (target_batch, c_s)
+        s = s + n.unsqueeze(1)  # (target_batch, l, c_s)
 
         for block in self.s_transitions:
-            s = s + block(s)  # (bs, l, c_s)
+            s = s + block(s)  # (target_batch, l, c_s)
 
-        return s, z  # s: (bs, l, c_s); z: (b, l, l, c_z)
+        return s, z  # s: (target_batch, l, c_s); z: (b, l, l, c_z)
 
 
 # ===========================================================================
@@ -2513,7 +3096,12 @@ class DiffusionModule(nn.Module):
         self.token_norm = nn.LayerNorm(c_token)
 
     def set_kernel_backend(self, backend: str | None) -> None:
+        self.atom_encoder.set_kernel_backend(backend)
+        self.atom_decoder.set_kernel_backend(backend)
         self.token_transformer.set_kernel_backend(backend)
+
+    def set_memory_mode(self, mode: str | None) -> None:
+        self.conditioning.set_memory_mode(mode)
 
     def forward(
         self,
@@ -2549,6 +3137,19 @@ class DiffusionModule(nn.Module):
         if t.numel() == 1:
             t = t.expand(bsz)  # (bs,)
 
+        # Within one diffusion step, every sample of an input shares one noise
+        # level t when t is uniform per input; share conditioning across samples
+        # on the fast DiT path to avoid repeating s GEMMs per sample.
+        base_batch = z_trunk.shape[0]
+        uniform_t_per_input = num_diffusion_samples == 1 or bool(
+            (t.view(base_batch, num_diffusion_samples) == t.view(base_batch, num_diffusion_samples)[:, :1]).all().item()
+        )
+        share_s = (
+            num_diffusion_samples > 1
+            and uniform_t_per_input
+            and self.token_transformer.fast_step_active(x_noisy)
+        )
+
         # Step 1: conditioning (pair z is cached across diffusion steps)
         s, z = self.conditioning(
             t_hat=t,
@@ -2559,7 +3160,8 @@ class DiffusionModule(nn.Module):
             sigma_data=sigma,
             num_diffusion_samples=num_diffusion_samples,
             inference_cache=inference_cache,
-        )  # (bs, l, c_token), (b, l, l, c_z)
+            share_s_across_samples=share_s,
+        )  # (b or bs, l, c_token), (b, l, l, c_z)
 
         # Step 2: normalize noisy coords
         denom = torch.sqrt(t * t + sigma * sigma)  # (bs,)
@@ -2582,7 +3184,10 @@ class DiffusionModule(nn.Module):
         )  # a: (bs, l, c_token); q/c: (bs, a, c_atom); metadata and atom intermediate list
 
         # Step 4: add conditioned s
-        a = a + self.s_to_token(self.s_step_norm(s))  # (bs, l, c_token)
+        s_step = self.s_to_token(self.s_step_norm(s))  # (b or bs, l, c_token)
+        if s_step.shape[0] != a.shape[0]:
+            s_step = s_step.repeat_interleave(num_diffusion_samples, dim=0)  # (bs, l, c_token)
+        a = a + s_step  # (bs, l, c_token)
 
         # Step 5: token transformer
         a, _ = self.token_transformer(
@@ -2608,6 +3213,7 @@ class DiffusionModule(nn.Module):
             atom_attention_mask=ref_mask,
             num_diffusion_samples=num_diffusion_samples,
             return_intermediates=return_atom_repr,
+            inference_cache=inference_cache,
         )  # r_update: (bs, a, 3); atom intermediate list
 
         # Step 8: compute denoised output
@@ -2676,6 +3282,9 @@ class DiffusionStructureHead(nn.Module):
 
     def set_kernel_backend(self, backend: str | None) -> None:
         self.diffusion_module.set_kernel_backend(backend)
+
+    def set_memory_mode(self, mode: str | None) -> None:
+        self.diffusion_module.set_memory_mode(mode)
 
     # ------------------------------------------------------------------
     # Helpers
