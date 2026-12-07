@@ -1227,9 +1227,9 @@ family = "esmfold2"
 size_category = "structure"
 generation_contract = "not_applicable"
 msa_conditioning = true
-official_golden = { metadata = "tests/goldens/esmfold2.json=sha256:60b9e8827615a73acd89ac23f13e3d0a412c17879fbf3308444546e6bbb4ff03", tensors = "tests/goldens/esmfold2.safetensors=sha256:a1a9f3b7a9f7e36ef6a7077d76fa1b1c8b5529ed42ac2cfa485797162ce866fb" }
+official_golden = { metadata = "tests/goldens/esmfold2.json=sha256:87ee87db55fa0ffa55aedfe034bcce865cfc57e85eb7aede3bd148dca9b8320e", tensors = "tests/goldens/esmfold2.safetensors=sha256:4a1906308d0b7450b7011bb3efc9e9eb166c752f930014962d05aedb39837919" }
 fast_repo = "Synthyra/ESMFold2"
-fast_revision = "3af4dc725f9c78ab211bc60455db11ba2433d148"
+fast_revision = "76514916e476d3e75167e70b4379ab9e3274f5db"
 fast_files = [
   "config.json=git-sha1:2c4d03b5bfd3c61c6f8552b8c6b2c37c97d41ff3",
   "model.safetensors=sha256:c88d8d83ccff87551fd9f2e9b3e2abeafed0056a48073b4a9edb0bf1e8bcc558",
@@ -1248,9 +1248,9 @@ family = "esmfold2"
 size_category = "structure"
 generation_contract = "not_applicable"
 msa_conditioning = false
-official_golden = { metadata = "tests/goldens/esmfold2_fast.json=sha256:659bb338be4584787faff619d1cbcb8766aece7b5facf8a84470e850299b662f", tensors = "tests/goldens/esmfold2_fast.safetensors=sha256:8da91024a2cc63984585267a18f595892ebe489b2a05c4f79a994c3ac5de2f40" }
+official_golden = { metadata = "tests/goldens/esmfold2_fast.json=sha256:1d55944bc08dcab336b1d24dab6efd0ad2c6893a534dc282d2094832668953f7", tensors = "tests/goldens/esmfold2_fast.safetensors=sha256:b097feed560eb7abe30265cb9abef2f34262c6c375adc05567263caf929b5265" }
 fast_repo = "Synthyra/ESMFold2-Fast"
-fast_revision = "92fc7c31236b21c646dd954873e906b30258d308"
+fast_revision = "0aec52b9af1ca49554b0d554dec0e09bb0b2fd95"
 fast_files = [
   "config.json=git-sha1:6e0f5417a01096e18b01070d4f5add1b905d1153",
   "model.safetensors=sha256:f0806aae7a776440d303e84a1717783d969e8b5d03ce0ce6db9f39b1dc2711d0",
@@ -1568,18 +1568,18 @@ offline_behavior = "requires_cached_verified_file"
 [[golden_artifacts]]
 id = "esmfold2"
 repository = "Synthyra/fastplms_parity_goldens"
-revision = "50b93a0fc2be21a36c2522118754c74c4a9631ad"
+revision = "e1660c75c50936d2e6ca299f731e010834decd30"
 path = "goldens/esmfold2.safetensors"
-sha256 = "a1a9f3b7a9f7e36ef6a7077d76fa1b1c8b5529ed42ac2cfa485797162ce866fb"
+sha256 = "4a1906308d0b7450b7011bb3efc9e9eb166c752f930014962d05aedb39837919"
 size = 2573976
 offline_behavior = "requires_cached_verified_file"
 
 [[golden_artifacts]]
 id = "esmfold2_fast"
 repository = "Synthyra/fastplms_parity_goldens"
-revision = "50b93a0fc2be21a36c2522118754c74c4a9631ad"
+revision = "e1660c75c50936d2e6ca299f731e010834decd30"
 path = "goldens/esmfold2_fast.safetensors"
-sha256 = "8da91024a2cc63984585267a18f595892ebe489b2a05c4f79a994c3ac5de2f40"
+sha256 = "b097feed560eb7abe30265cb9abef2f34262c6c375adc05567263caf929b5265"
 size = 2573976
 offline_behavior = "requires_cached_verified_file"
 

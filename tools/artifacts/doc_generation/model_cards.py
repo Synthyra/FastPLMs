@@ -70,6 +70,21 @@ def _model_title(spec: ModelSpec) -> str:
     return " ".join(scale_names.get(part.lower(), part) for part in repository_name.split("_"))
 
 
+def _esmfold2_upgrade_banner(spec: ModelSpec) -> str:
+    """State prominently at the top of 2.1-upgraded ESMFold2 cards that the repo kept its name."""
+
+    if spec.family.id != "esmfold2" or not spec.official.repo_id.startswith("biohub/ESMFold2.1"):
+        return ""
+    text = (
+        f"This repository keeps the `{spec.fast.repo_id}` checkpoint name and has been "
+        f"upgraded in place from ESMFold 2.0 to `{spec.official.repo_id}` weights, "
+        "with self-contained Triton kernels enabled by default on CUDA compute "
+        "capability 8.0+ inference. The previous ESMFold 2.0 release remains available "
+        'at the `v2.0` tag (`revision="v2.0"`).'
+    )
+    return textwrap.fill(text, width=79, break_long_words=False, break_on_hyphens=False) + "\n\n"
+
+
 def _model_overview(spec: ModelSpec) -> str:
     """Introduce the checkpoint in task-oriented prose."""
 
@@ -135,6 +150,7 @@ def render_model_card(
     tokenizer_details = ""
     notes = ""
     model_overview = _model_overview(spec)
+    esmfold2_upgrade_banner = _esmfold2_upgrade_banner(spec)
     esmfold2_quick_start = _esmfold2_quick_start(spec)
     confidence_adaptation = _confidence_adaptation_section(spec, evidence_root)
     confidence_research = _live_confidence_section(spec) + _confidence_research_section(spec, evidence_root)
@@ -240,7 +256,7 @@ tags:
 
 # {_model_title(spec)}
 
-{esmfold2_quick_start}{confidence_adaptation}{model_overview}{_installation_section(spec)}{generic_quick_start}\
+{esmfold2_upgrade_banner}{esmfold2_quick_start}{confidence_adaptation}{model_overview}{_installation_section(spec)}{generic_quick_start}\
 {attention_usage}{sequence_forward}{embedding_usage}{task_head_usage}{peft_usage}\
 {sequence_ttt_usage}{family_usage}{confidence_research}{notes}## Technical details
 

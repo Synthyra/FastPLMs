@@ -1,7 +1,7 @@
 # Public evidence payloads; runtime configuration and test inputs remain in Git.
 schema_version = 1
 repository = "Synthyra/FastPLMs-artifacts"
-revision = "62de7717d7462397b74ff04f3b54522f5739ef48"
+revision = "a0e5503cd6684fb7cb4e9ef19a31e9a9daba6bf6"
 
 [[files]]
 path = "docs/evidence/attention/backend_latency.json"
@@ -340,13 +340,13 @@ sha256 = "873b1b325a43d8e0f35f355c8914a2a9fe611cc48763875e9e6a22e09ec9ebcb"
 
 [[files]]
 path = "tests/goldens/esmfold2.json"
-size = 8698
-sha256 = "60b9e8827615a73acd89ac23f13e3d0a412c17879fbf3308444546e6bbb4ff03"
+size = 8829
+sha256 = "87ee87db55fa0ffa55aedfe034bcce865cfc57e85eb7aede3bd148dca9b8320e"
 
 [[files]]
 path = "tests/goldens/esmfold2.safetensors"
 size = 2573976
-sha256 = "a1a9f3b7a9f7e36ef6a7077d76fa1b1c8b5529ed42ac2cfa485797162ce866fb"
+sha256 = "4a1906308d0b7450b7011bb3efc9e9eb166c752f930014962d05aedb39837919"
 
 [[files]]
 path = "tests/goldens/esmfold2_300.json"
@@ -390,13 +390,13 @@ sha256 = "97b58525aefd21c23ec6cb2defa3b3b41982c872dfe70d94306648edbe40a5b9"
 
 [[files]]
 path = "tests/goldens/esmfold2_fast.json"
-size = 8718
-sha256 = "659bb338be4584787faff619d1cbcb8766aece7b5facf8a84470e850299b662f"
+size = 8849
+sha256 = "1d55944bc08dcab336b1d24dab6efd0ad2c6893a534dc282d2094832668953f7"
 
 [[files]]
 path = "tests/goldens/esmfold2_fast.safetensors"
 size = 2573976
-sha256 = "8da91024a2cc63984585267a18f595892ebe489b2a05c4f79a994c3ac5de2f40"
+sha256 = "b097feed560eb7abe30265cb9abef2f34262c6c375adc05567263caf929b5265"
 
 [[files]]
 path = "docs/evidence/confidence/esmfold2_300-v1.json"

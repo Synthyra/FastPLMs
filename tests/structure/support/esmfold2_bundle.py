@@ -543,6 +543,10 @@ def _load_candidate_model(
     )
     model = model.eval().to(device=device)
     model.set_kernel_backend(None)
+    if not _is_experimental(model):
+        # Official Biohub ESMFold 2.1 (esm>=3.5) enforces the half_window=64 sliding
+        # window even without flash-attn; align 2.1 candidate comparison accordingly.
+        model.set_atom_attention("windowed")
     model.reload_esmc(precision=precision, device=device)
     return model
 

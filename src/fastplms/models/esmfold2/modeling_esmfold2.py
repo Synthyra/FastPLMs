@@ -1421,9 +1421,12 @@ class ESMFold2Model(
 
     def _init_pair_state(self, ref: Tensor) -> Tensor:
         # ref: (b, l, l, d_pair).
+        # Inverse-CDF truncated normal matches Biohub ESMFold 2.1 (esm>=3.5): PyTorch >2.11
+        # switched nn.init.trunc_normal_ to rejection sampling, shifting seeded RNG offsets.
         std = math.sqrt(2.0 / (5.0 * ref.shape[-1]))
-        state = torch.empty_like(ref, dtype=torch.float32)  # ref.shape
-        nn.init.trunc_normal_(state, mean=0.0, std=std, a=-3 * std, b=3 * std)  # ref.shape
+        bound = math.erf(3.0 / math.sqrt(2.0))
+        state = torch.empty_like(ref, dtype=torch.float32).uniform_(-bound, bound)  # ref.shape
+        state.erfinv_().mul_(std * math.sqrt(2.0)).clamp_(-3 * std, 3 * std)  # ref.shape
         return state.to(dtype=ref.dtype)  # ref.shape
 
     def _run_one_loop(

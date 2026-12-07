@@ -10,6 +10,12 @@ tags:
 
 # ESMFold2
 
+This repository keeps the `Synthyra/ESMFold2` checkpoint name and has been
+upgraded in place from ESMFold 2.0 to `biohub/ESMFold2.1` weights, with
+self-contained Triton kernels enabled by default on CUDA compute capability
+8.0+ inference. The previous ESMFold 2.0 release remains available at the
+`v2.0` tag (`revision="v2.0"`).
+
 ## Quick start
 
 Load the published model, fold two protein chains together, and write an mmCIF
