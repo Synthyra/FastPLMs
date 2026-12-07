@@ -221,8 +221,8 @@ def _pair_triton_kernels() -> dict[str, Any]:
         num_rows,
         out_width,
         in_width,
-        stride_b: tl.constexpr,
-        num_cols: tl.constexpr,
+        stride_b,
+        num_cols,
         tile_m: tl.constexpr,
         tile_n: tl.constexpr,
         tile_k: tl.constexpr,
@@ -287,9 +287,11 @@ def _pair_triton_kernels() -> dict[str, Any]:
 
         delta = tl.sigmoid(acc_gate) * acc_val
         if has_drop_mask:
-            batch_idx = offs_m // stride_b
-            col_idx = offs_m % num_cols
-            mask_row = batch_idx * num_cols + col_idx
+            stride_b_i64 = tl.cast(stride_b, tl.int64)
+            num_cols_i64 = tl.cast(num_cols, tl.int64)
+            batch_idx = offs_m // stride_b_i64
+            col_idx = offs_m % num_cols_i64
+            mask_row = batch_idx * num_cols_i64 + col_idx
             drop_tile = tl.load(
                 drop_mask_ptr + mask_row[:, None] * n_i64 + offs_n[None, :],
                 mask=mask_mn,
@@ -494,7 +496,7 @@ def _pair_triton_kernels() -> dict[str, Any]:
                 mask=mask_k,
                 other=0,
             ).to(tl.int32)
-            acc = acc + tl.where(m_tile == 0, neg_inf, 0.0)[:, None]
+            acc = tl.where((m_tile == 0)[:, None], neg_inf, acc)
         acc = tl.where(mask_k[:, None], acc, neg_inf)
 
         out_ptrs = (
@@ -631,6 +633,10 @@ def fused_gated_gemm_with_residual(
     # x_gate, x_val: (b, i, j, k); w_gate, w_proj: (n, k); residual: (b, i, j, n); drop_mask: (b, 1, j, n) or None
     _require_cuda_inference("x_gate", x_gate)
     batch_size, num_rows_l, num_cols_l, in_width = x_gate.shape
+    if x_val.shape != (batch_size, num_rows_l, num_cols_l, in_width):
+        raise PairKernelUnavailable(
+            f"x_val shape {tuple(x_val.shape)} must match x_gate {tuple(x_gate.shape)}."
+        )
     out_width = w_gate.shape[0]
     total_rows = batch_size * num_rows_l * num_cols_l
 

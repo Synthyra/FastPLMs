@@ -195,6 +195,15 @@ def validate_prepared_auxiliary_inputs(
         )
 
 
+def _cuda_device_capability(tensor: Tensor) -> tuple[int, int] | None:
+    """Return CUDA compute capability ``(major, minor)`` for a CUDA tensor."""
+
+    # tensor: (...)
+    if not tensor.is_cuda:
+        return None
+    return tuple(torch.cuda.get_device_capability(tensor.device))
+
+
 def _resolve_kernel_backend(module: nn.Module, tensor: Tensor) -> str | None:
     """Resolve the effective execution backend for one module call."""
 
@@ -206,6 +215,14 @@ def _resolve_kernel_backend(module: nn.Module, tensor: Tensor) -> str | None:
         return BACKEND_CUEQ if CUE_AVAILABLE else None
     if not (TRITON_KERNELS_AVAILABLE and tensor.is_cuda and not torch.is_grad_enabled()):
         return None
+    capability = _cuda_device_capability(tensor)
+    if capability is None or capability < (8, 0):
+        if requested == BACKEND_AUTO:
+            return None
+        raise RuntimeError(
+            f"backend={requested!r} requires CUDA compute capability >= (8, 0) "
+            f"for BF16 Triton kernels, got {capability}."
+        )
     if requested == BACKEND_AUTO:
         return BACKEND_FAST
     return str(requested)
@@ -1626,6 +1643,7 @@ class SWA3DRoPEAttention(nn.Module):
         self.scale = self.head_dim**-0.5
         self.half_window = half_window
         self._atom_attention = ATOM_ATTENTION_DENSE
+        self._atom_attention_explicit = False
         self._kernel_backend: str | None = None
 
         self.Wqkv = nn.Linear(d_model, 3 * d_model, bias=False)
@@ -1635,6 +1653,17 @@ class SWA3DRoPEAttention(nn.Module):
     def set_atom_attention(self, mode: str) -> None:
         validate_atom_attention(mode)
         self._atom_attention = mode
+        self._atom_attention_explicit = True
+
+    def _uses_triton_swa(self, tensor: Tensor) -> bool:
+        """Return whether this attention module should execute the windowed Triton SWA kernel."""
+
+        # tensor: (b, a, d_model)
+        if not _fast_active(self, tensor):
+            return False
+        if self._atom_attention == ATOM_ATTENTION_WINDOWED:
+            return True
+        return not self._atom_attention_explicit
 
     def set_kernel_backend(self, backend: str | None) -> None:
         validate_kernel_backend(backend)
@@ -1687,7 +1716,7 @@ class SWA3DRoPEAttention(nn.Module):
         batch_size, n_atoms = x.shape[:2]
         cos, sin = attention_params[0], attention_params[1]  # each (b, a, r)
 
-        if self._atom_attention == ATOM_ATTENTION_DENSE and _fast_active(self, x):
+        if self._uses_triton_swa(x):
             try:
                 seqlen = _prefix_seqlen(x, attention_params, None)  # (b,)
                 qkv = self.Wqkv(x)  # (b, a, 3 * d_model)
@@ -2013,7 +2042,7 @@ class SWAAtomTransformer(nn.Module):
             not return_intermediates
             and len(self.blocks) > 0
             and _atom_fast_serves(self.blocks[0], q_l)
-            and cast(SWAAtomBlock, self.blocks[0]).attn._atom_attention == ATOM_ATTENTION_DENSE
+            and cast(SWAAtomBlock, self.blocks[0]).attn._uses_triton_swa(q_l)
         ):
             try:
                 return self._fused_forward(q_l, c_l, attention_params, inference_cache)  # (b, a, d_atom)
@@ -2217,8 +2246,10 @@ class ESMFold2AtomEncoder(nn.Module):
             atom_to_token_exp = atom_to_token.repeat_interleave(num_diffusion_samples, 0)  # (bs, a)
         atom_mask_bool = mask_exp.bool()  # (bs, a)
         a: Tensor | None = None
-        if len(self.atom_transformer.blocks) > 0 and _atom_fast_serves(
-            self.atom_transformer.blocks[0], q_to_a
+        if (
+            len(self.atom_transformer.blocks) > 0
+            and _atom_fast_serves(self.atom_transformer.blocks[0], q_to_a)
+            and not torch.are_deterministic_algorithms_enabled()
         ):
             try:
                 a = _fused_segment_mean(

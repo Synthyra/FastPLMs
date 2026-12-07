@@ -557,12 +557,14 @@ class ESMFold2ExperimentalModel(ESMFold2EmbeddingMixin, ESMFold2AttentionMixin, 
         """Select how atoms attend to each other in the atom encoders and decoder.
 
         Args:
-            mode: ``"dense"`` (default) lets every atom attend to every atom slot,
-                as the official model does without flash-attn. ``"windowed"``
-                restricts each atom to 64 real neighbors on each side through
-                PyTorch's variable-length FlashAttention, as the official model
-                does with flash-attn. It needs CUDA, costs linear rather than
-                quadratic memory in the atom count, and changes numerical output.
+            mode: ``"dense"`` forces every atom to attend to every atom slot
+                (disabling windowed Triton SWA even under ``"auto"`` or
+                ``"fast"``). ``"windowed"`` restricts each atom to 64 real
+                neighbors on each side, using the fused Triton SWA kernel when
+                ``"auto"`` or ``"fast"`` is active and PyTorch's
+                variable-length FlashAttention otherwise. Before this method is
+                called, ``"auto"`` and ``"fast"`` default to Triton SWA on
+                Ampere+ CUDA inference while PyTorch paths use dense attention.
         """
         validate_atom_attention(mode)
         for module in self.modules():
@@ -709,7 +711,7 @@ class ESMFold2ExperimentalModel(ESMFold2EmbeddingMixin, ESMFold2AttentionMixin, 
             )
         if self._esmc is None:
             raise RuntimeError("ESMFold2 language-model features require load_esmc=True.")
-        if self.device.type == "cuda" and next(self._esmc.parameters()).device.type != "cuda":
+        if self.device.type == "cuda" and next(self._esmc.parameters()).device != self.device:
             self._esmc.to(self.device)
         pad_to = 16 if self._esmc_fp8 else None
         with _lm_precision_context(self._esmc_precision_status.resolved, self.device):
@@ -880,6 +882,7 @@ class ESMFold2ExperimentalModel(ESMFold2EmbeddingMixin, ESMFold2AttentionMixin, 
                     device=z1.device,
                     dtype=z1.dtype,
                 )  # (b, l, l, d_pair)
+                token_bonds_encoding = torch.empty_like(relative_position_encoding)  # (b, l, l, d_pair)
                 z_init = torch.empty_like(relative_position_encoding)  # (b, l, l, d_pair)
                 for lo, hi in row_bands(seq_len_l):
                     rel_band = self.rel_pos.forward_rows(
@@ -893,10 +896,10 @@ class ESMFold2ExperimentalModel(ESMFold2EmbeddingMixin, ESMFold2AttentionMixin, 
                     )  # (b, r_band, l, d_pair)
                     relative_position_encoding[:, lo:hi] = rel_band  # (b, r_band, l, d_pair)
                     bonds_band = self.token_bonds(token_bonds[:, lo:hi].float())  # (b, r_band, l, d_pair)
+                    token_bonds_encoding[:, lo:hi] = bonds_band  # (b, r_band, l, d_pair)
                     z_init[:, lo:hi] = (
                         z1[:, lo:hi].unsqueeze(2) + z2.unsqueeze(1) + rel_band + bonds_band
                     )  # (b, r_band, l, d_pair)
-                token_bonds_encoding = self.token_bonds(token_bonds.float())  # (b, l, l, d_pair)
                 del z1, z2
             else:
                 z_init = self.z_init_1(x_inputs).unsqueeze(2) + self.z_init_2(x_inputs).unsqueeze(1)  # (b, l, l, d_pair)

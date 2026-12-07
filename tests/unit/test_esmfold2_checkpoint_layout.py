@@ -30,10 +30,14 @@ from fastplms.models.esmfold2.esmfold2_checkpoint_layout import (
     normalize_hf_esmfold2_config_dict,
 )
 from fastplms.models.esmfold2.modeling_esmfold2 import ESMFold2Model
+from fastplms.models.esmfold2.modeling_esmfold2_classification import (
+    ESMFold2ForSequenceClassification,
+    ESMFold2ForTokenClassification,
+)
 
 
 def _sample_hf_config(*, msa_conditioning: bool) -> dict[str, object]:
-    """Build a minimal Biohub HF ESMFold 2.1 style config payload."""
+    """Build a Biohub HF ESMFold 2.1 style config payload using real Biohub keys."""
 
     return {
         "model_type": "esmfold2",
@@ -43,35 +47,56 @@ def _sample_hf_config(*, msa_conditioning: bool) -> dict[str, object]:
         "single_inputs_size": 451,
         "sliding_window": 128,
         "folding_trunk_num_hidden_layers": 48 if msa_conditioning else 24,
-        "folding_trunk_num_attention_heads": 4,
-        "folding_trunk_dropout": 0.0,
-        "num_loops": 3,
+        "folding_trunk_num_attention_heads": 8,
+        "folding_trunk_dropout": 0.25,
+        "num_loops": 20,
+        "lm_d_model": 2560,
+        "lm_num_layers": 80,
         "msa_encoder": {
             "enabled": msa_conditioning,
             "num_hidden_layers": 4,
-            "hidden_size": 64,
+            "hidden_size": 128,
+            "outer_hidden_size": 32,
             "num_attention_heads": 8,
+            "head_dim": 16 if msa_conditioning else 32,
         },
         "atom_encoder": {
             "hidden_size": 128,
             "token_hidden_size": 768,
             "num_hidden_layers": 3,
             "num_attention_heads": 4,
+            "expansion_ratio": 2,
         },
         "structure_head": {
-            "num_hidden_layers": 24,
-            "num_attention_heads": 16,
-            "token_hidden_size": 768,
-            "sigma_data": 16.0,
-            "num_sampling_steps": 50,
+            "diffusion_module": {
+                "hidden_size": 768,
+                "token_hidden_size": 768,
+                "num_hidden_layers": 12,
+                "num_attention_heads": 16,
+                "sigma_data": 16.0,
+                "fourier_dim": 256,
+                "transition_multiplier": 2,
+                "atom_encoder": {
+                    "hidden_size": 128,
+                    "num_hidden_layers": 3,
+                    "num_attention_heads": 4,
+                },
+            },
+            "num_distogram_bins": 64,
+            "inference_num_steps": 68,
+            "inference_sigma_max_ratio": 160.0,
+            "inference_sigma_min_ratio": 0.0004,
+            "inference_exponent": 7.0,
         },
         "confidence_head": {
+            "enabled": True,
             "num_hidden_layers": 4,
-            "num_attention_heads": 4,
-            "plddt_bins": 50,
-            "pae_bins": 64,
-            "pde_bins": 64,
-            "dist_bins": 39,
+            "num_attention_heads": 8,
+            "dropout": 0.25,
+            "num_plddt_bins": 50,
+            "num_pae_bins": 64,
+            "num_pde_bins": 64,
+            "distogram_bins": 39,
         },
     }
 
@@ -94,18 +119,28 @@ def test_hf_config_normalization_handles_full_and_fast_layouts() -> None:
     assert not is_hf_esmfold2_config_dict(full_norm)
     assert full_norm["msa_conditioning"] is True
     assert full_norm["msa_encoder"]["enabled"] is True
+    assert full_norm["msa_encoder"]["msa_head_width"] == 16
     assert full_norm["folding_trunk"]["n_layers"] == 48
+    assert full_norm["num_loops"] == 20
+    assert full_norm["structure_head"]["inference_num_steps"] == 68
+    assert full_norm["structure_head"]["diffusion_module"]["token_num_blocks"] == 12
+    assert full_norm["esmc_id"] == "biohub/ESMC-6B"
     assert fast_norm["msa_conditioning"] is False
     assert fast_norm["msa_encoder"]["enabled"] is False
+    assert fast_norm["msa_encoder"]["msa_head_width"] == 32
     assert fast_norm["folding_trunk"]["n_layers"] == 24
+    assert fast_norm["esmc_id"] == "biohub/ESMC-6B"
 
     config = ESMFold2Config(**full_hf)
     assert config.d_pair == 128
     assert config.folding_trunk.n_layers == 48
+    assert config.num_loops == 20
+    assert config.structure_head.inference_num_steps == 68
     assert config.msa_conditioning is True
     assert config.msa_encoder.enabled is True
     assert config.confidence_head is not None
     assert config.confidence_head.folding_trunk.n_layers == 4
+    assert config.confidence_head.num_plddt_bins == 50
 
     fast_config = ESMFold2Config(**fast_hf)
     assert fast_config.folding_trunk.n_layers == 24
@@ -250,8 +285,10 @@ def test_auto_kernel_backend_falls_back_when_gradients_are_enabled(
 
     class FakeCudaTensor:
         is_cuda = True
+        device = torch.device("cuda:0")
 
     monkeypatch.setattr(common, "TRITON_KERNELS_AVAILABLE", True)
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _dev=None: (9, 0))
     fake_module = SimpleNamespace(_kernel_backend="auto")
     fake = FakeCudaTensor()
 
@@ -264,6 +301,80 @@ def test_auto_kernel_backend_falls_back_when_gradients_are_enabled(
         assert common._resolve_kernel_backend(fake_module, fake) is None  # type: ignore[arg-type]
         assert common._fused_active(fake_module, fake) is False  # type: ignore[arg-type]
         assert common._fast_active(fake_module, fake) is False  # type: ignore[arg-type]
+
+
+def test_triton_kernel_backend_gates_on_sm80_compute_capability(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from types import SimpleNamespace
+
+    class FakeCudaTensor:
+        is_cuda = True
+        device = torch.device("cuda:0")
+
+    monkeypatch.setattr(common, "TRITON_KERNELS_AVAILABLE", True)
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _dev=None: (7, 5))
+    fake = FakeCudaTensor()
+
+    with torch.no_grad():
+        assert (
+            common._resolve_kernel_backend(SimpleNamespace(_kernel_backend="auto"), fake) is None  # type: ignore[arg-type]
+        )
+        for explicit in ("fused", "fast"):
+            with pytest.raises(RuntimeError, match="compute capability >= \\(8, 0\\)"):
+                common._resolve_kernel_backend(
+                    SimpleNamespace(_kernel_backend=explicit), fake  # type: ignore[arg-type]
+                )
+
+
+def test_atom_attention_dispatch_respects_explicit_dense_and_windowed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class FakeCudaTensor:
+        is_cuda = True
+        device = torch.device("cuda:0")
+
+    monkeypatch.setattr(common, "TRITON_KERNELS_AVAILABLE", True)
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _dev=None: (9, 0))
+    monkeypatch.setattr(common, "_varlen_attn", object())
+    fake = FakeCudaTensor()
+
+    attn = common.SWA3DRoPEAttention(d_model=128, n_heads=4)
+    attn.set_kernel_backend("auto")
+    with torch.no_grad():
+        # Unset default under auto/fast activates Triton SWA.
+        assert attn._uses_triton_swa(fake) is True  # type: ignore[arg-type]
+        # Explicit dense must never silently run windowed Triton SWA.
+        attn.set_atom_attention("dense")
+        assert attn._uses_triton_swa(fake) is False  # type: ignore[arg-type]
+        attn.set_kernel_backend("fast")
+        assert attn._uses_triton_swa(fake) is False  # type: ignore[arg-type]
+        # Explicit windowed routes to Triton SWA when auto/fast is active.
+        attn.set_atom_attention("windowed")
+        assert attn._uses_triton_swa(fake) is True  # type: ignore[arg-type]
+        attn.set_kernel_backend("fused")
+        assert attn._uses_triton_swa(fake) is False  # type: ignore[arg-type]
+        attn.set_kernel_backend(None)
+        assert attn._uses_triton_swa(fake) is False  # type: ignore[arg-type]
+
+
+def test_segment_mean_kernel_refuses_deterministic_algorithms() -> None:
+    from fastplms.models.esmfold2.esmfold2_kernels_diffusion import (
+        DiffusionKernelUnavailable,
+        segment_mean_atom_to_token,
+    )
+
+    previous = torch.are_deterministic_algorithms_enabled()
+    try:
+        torch.use_deterministic_algorithms(True)
+        with pytest.raises(DiffusionKernelUnavailable, match="deterministic"):
+            segment_mean_atom_to_token(
+                torch.zeros(1, 2, 4),
+                torch.zeros(1, 2, dtype=torch.long),
+                1,
+            )
+    finally:
+        torch.use_deterministic_algorithms(previous)
 
 
 def test_apply_torch_compile_switches_auto_to_none_and_rejects_explicit_triton(
@@ -284,9 +395,48 @@ def test_apply_torch_compile_switches_auto_to_none_and_rejects_explicit_triton(
 
 
 def test_unused_v2_0_confidence_keys_are_ignored_on_load() -> None:
-    patterns = [re.compile(pattern) for pattern in ESMFold2Model._keys_to_ignore_on_load_unexpected]
-    for legacy_key in UNUSED_RELEASE_CONFIDENCE_KEYS:
-        assert any(pattern.search(legacy_key) for pattern in patterns), legacy_key
+    for model_cls in (
+        ESMFold2Model,
+        ESMFold2ForSequenceClassification,
+        ESMFold2ForTokenClassification,
+    ):
+        patterns = [re.compile(pattern) for pattern in model_cls._keys_to_ignore_on_load_unexpected]
+        for legacy_key in UNUSED_RELEASE_CONFIDENCE_KEYS:
+            assert any(pattern.search(legacy_key) for pattern in patterns), (
+                model_cls.__name__,
+                legacy_key,
+            )
+
+
+def test_esmfold2_bundle_accepts_esmfold2_state_transform() -> None:
+    from tests.structure.support import esmfold2_bundle
+    from tests.structure.support.state_contract import request_fingerprint
+
+    request: dict[str, object] = {
+        "schema_version": esmfold2_bundle.schema_version,
+        "model_id": "esmfold2",
+        "architecture": "ESMFold2",
+        "official": {"repo_id": "biohub/ESMFold2.1", "revision": "a" * 40, "files": []},
+        "candidate": {"repo_id": "Synthyra/ESMFold2", "revision": "b" * 40, "files": []},
+        "candidate_auto_model": "fastplms.models.esmfold2.modeling_esmfold2.ESMFold2Model",
+        "state_transform": "esmfold2_to_fastplms_v1",
+        "backbone_model": "esmc_6b",
+        "attention_backend": "sdpa",
+        "deterministic_algorithms": True,
+        "sequence": "MQIFV",
+        "seed": 7,
+        "sampling_steps": 4,
+        "official_backbone": {"repo_id": "biohub/ESMC-6B", "revision": "c" * 40, "files": []},
+    }
+    request["request_sha256"] = request_fingerprint(request)
+    esmfold2_bundle._validate_request(request)
+
+    legacy_request = dict(request)
+    legacy_request.pop("request_sha256")
+    legacy_request["state_transform"] = "identity"
+    legacy_request["request_sha256"] = request_fingerprint(legacy_request)
+    with pytest.raises(ValueError, match="esmfold2_to_fastplms_v1"):
+        esmfold2_bundle._validate_request(legacy_request)
 
 
 def test_big_memory_mode_matches_default_mode_on_tiny_model(
@@ -311,3 +461,115 @@ def test_big_memory_mode_matches_default_mode_on_tiny_model(
     assert model.result_to_cif(big_out) == model.result_to_cif(baseline)
     torch.testing.assert_close(big_out.plddt, baseline.plddt, atol=1e-5, rtol=1e-5)
     assert big_out.ptm == pytest.approx(baseline.ptm, abs=1e-5)
+
+
+@pytest.mark.gpu
+def test_triton_pair_and_swa_kernels_parity_and_no_per_length_recompile() -> None:
+    from fastplms.models.esmfold2 import esmfold2_kernels_pair as pair_kernels
+
+    assert torch.cuda.is_available()
+    assert pair_kernels.TRITON_KERNELS_AVAILABLE
+    assert tuple(torch.cuda.get_device_capability()) >= (8, 0)
+
+    device = torch.device("cuda")
+    torch.manual_seed(13)
+    block = common.PairUpdateBlock(d_pair=64, expansion_ratio=2).eval().to(device)
+    block.set_chunk_size(None)
+
+    # Run three distinct lengths and verify parity plus zero per-length JIT growth
+    # in _gated_gemm_residual_fwd_kernel.
+    lengths = (17, 29, 43)
+    cache_counts: list[int] = []
+    with torch.no_grad():
+        for seq_len in lengths:
+            pair = torch.randn(2, seq_len, seq_len, 64, device=device, dtype=torch.bfloat16)
+            mask = torch.ones(2, seq_len, seq_len, device=device, dtype=torch.bool)
+            mask[1, seq_len - 3 :, :] = False
+            mask[1, :, seq_len - 3 :] = False
+
+            block.set_kernel_backend(None)
+            with torch.amp.autocast("cuda", dtype=torch.bfloat16):
+                ref = block(pair, pair_attention_mask=mask)
+
+            block.set_kernel_backend("fast")
+            fast = block(pair, pair_attention_mask=mask)
+            torch.testing.assert_close(fast.float(), ref.float(), atol=5e-2, rtol=5e-2)
+
+            kernel = pair_kernels._pair_triton_kernels()["gated_gemm_residual"]
+            device_caches = getattr(kernel, "device_caches", None)
+            if isinstance(device_caches, dict) and device_caches:
+                total_compiled = sum(
+                    len(entry[0]) if isinstance(entry, tuple) and entry else len(entry)
+                    for entry in device_caches.values()
+                )
+            else:
+                cache = getattr(kernel, "cache", {})
+                total_compiled = sum(
+                    len(entry) if isinstance(entry, dict) else 1 for entry in cache.values()
+                )
+            cache_counts.append(total_compiled)
+
+    assert cache_counts[0] >= 1
+    assert cache_counts[1] == cache_counts[0]
+    assert cache_counts[2] == cache_counts[0]
+
+
+@pytest.mark.gpu
+def test_triton_swa_explicit_dense_vs_windowed_parity_on_cuda() -> None:
+    from fastplms.models.esmfold2 import esmfold2_kernels_diffusion as diff_kernels
+
+    assert torch.cuda.is_available()
+    assert diff_kernels.TRITON_KERNELS_AVAILABLE
+    assert tuple(torch.cuda.get_device_capability()) >= (8, 0)
+
+    device = torch.device("cuda")
+    torch.manual_seed(23)
+    transformer = common.SWAAtomTransformer(
+        d_atom=128,
+        n_blocks=2,
+        n_heads=4,
+        swa_window_size=8,
+        expansion_ratio=2,
+    ).eval().to(device)
+    with torch.no_grad():
+        for blk in transformer.blocks:
+            torch.nn.init.normal_(blk.adaln_modulation[1].weight, std=0.2)
+
+    batch_size, n_atoms = 2, 24
+    atom_mask = torch.ones(batch_size, n_atoms, device=device, dtype=torch.bool)
+    atom_mask[1, 18:] = False
+    ref_pos = torch.randn(batch_size, n_atoms, 3, device=device)
+    ref_uid = torch.arange(n_atoms, device=device).div(3, rounding_mode="floor").expand(batch_size, -1)
+    cos, sin = transformer._build_3d_rope(ref_pos, ref_uid)
+    _, indices, cu_seqlens, max_seqlen, _ = common._prepare_atom_encoder_metadata(
+        atom_mask, torch.zeros(batch_size, n_atoms, device=device, dtype=torch.long), 1
+    )
+    params = (cos, sin, indices, cu_seqlens, max_seqlen)
+    q_l = torch.randn(batch_size, n_atoms, 128, device=device, dtype=torch.float32)
+    c_l = torch.randn(batch_size, n_atoms, 128, device=device, dtype=torch.float32)
+
+    with torch.no_grad():
+        transformer.set_kernel_backend(None)
+        for blk in transformer.blocks:
+            blk.attn.set_atom_attention("dense")
+        ref_dense = transformer(q_l, c_l, params)
+
+        for blk in transformer.blocks:
+            blk.attn.set_atom_attention("windowed")
+        ref_windowed = transformer(q_l, c_l, params)
+
+        transformer.set_kernel_backend("fast")
+        # Explicit dense must match PyTorch dense (not Triton windowed).
+        for blk in transformer.blocks:
+            blk.attn.set_atom_attention("dense")
+        fast_dense = transformer(q_l, c_l, params)
+        torch.testing.assert_close(fast_dense, ref_dense, atol=1e-4, rtol=1e-4)
+
+        # Explicit windowed routes to Triton SWA and matches PyTorch windowed on real atoms.
+        for blk in transformer.blocks:
+            blk.attn.set_atom_attention("windowed")
+        fast_windowed = transformer(q_l, c_l, params)
+        torch.testing.assert_close(
+            fast_windowed[atom_mask], ref_windowed[atom_mask], atol=5e-2, rtol=5e-2
+        )
+        assert (fast_windowed[atom_mask] - ref_dense[atom_mask]).abs().max() > 1e-2

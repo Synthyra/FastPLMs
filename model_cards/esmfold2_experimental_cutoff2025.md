@@ -214,7 +214,7 @@ configuration.
 
 ```python
 model.set_chunk_size(None)            # unchunked pair updates
-model.set_atom_attention("windowed")  # the official flash-attn atom window, through PyTorch
+model.set_atom_attention("windowed")  # the official flash-attn atom window, through PyTorch or Triton
 ```
 
 `set_chunk_size(None)` removes the row chunking of the pair-update blocks, which
@@ -226,6 +226,11 @@ CUDA and changes numerical output, within sampling spread on the measured
 panel. The
 [ESMFold2 guide](https://github.com/Synthyra/FastPLMs/blob/main/docs/esmfold2.md#measured-folding-cost)
 records the conditions, the dense-versus-windowed comparison, and the figure.
+
+On CUDA compute capability 8.0+ GPUs in inference mode, `kernel_backend="auto"`
+(the default) enables self-contained Triton pair and sliding-window atom kernels;
+call `model.set_kernel_backend(None)` for pure PyTorch execution, or
+`model.set_atom_attention("dense")` to force dense atom attention.
 
 
 ## Learned representation and ESMC precision

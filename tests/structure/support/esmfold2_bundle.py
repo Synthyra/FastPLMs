@@ -181,8 +181,10 @@ def _validate_request(request: Mapping[str, Any]) -> None:
         revision = source.get("revision")
         if not isinstance(revision, str) or len(revision) != 40:
             raise ValueError(f"{model_id}: {source_name} revision is not immutable.")
-    if request.get("state_transform") != "identity":
-        raise ValueError(f"{model_id}: ESMFold2 requires the identity state transform.")
+    if request.get("state_transform") != "esmfold2_to_fastplms_v1":
+        raise ValueError(
+            f"{model_id}: ESMFold2 requires the esmfold2_to_fastplms_v1 state transform."
+        )
     backbone_model = request.get("backbone_model")
     if not isinstance(backbone_model, str) or not backbone_model:
         raise ValueError(f"{model_id}: ESMFold2 requires a logical backbone model ID.")

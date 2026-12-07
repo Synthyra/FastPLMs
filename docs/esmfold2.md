@@ -154,7 +154,10 @@ repository (`biohub/ESMFold2.1` or `biohub/ESMFold2.1-Fast`), the loader reads
 `model.safetensors.index.json`, downloads only the shard containing folding
 parameters, skips bundled `esmc.*` shards and tensors, and translates keys into
 the native FastPLMs layout automatically. Native 2.0 checkpoints remain
-compatible on load.
+compatible on load (for both folding and classification classes). Biohub 2.1
+configs set `num_loops=20` and `structure_head.inference_num_steps=68` for
+`forward()` and `infer_protein()`; `fold()` and `fold_protein()` retain their
+explicit `num_loops=3, num_sampling_steps=50` method defaults.
 
 ## Triton kernels and memory mode
 
@@ -165,9 +168,9 @@ lazily on first CUDA inference call.
 
 | Kernel backend | Behavior | Requirements |
 | --- | --- | --- |
-| `"auto"` (default) | Activates `"fast"` Triton kernels (with sliding-window atom attention, `window_size=128`, matching official `flash-attn` and Triton inference) during `torch.no_grad()` CUDA inference and falls back to autograd-safe PyTorch when gradients are enabled, on CPU, or when Triton is unavailable. | None (Triton + CUDA for acceleration) |
-| `"fast"` | Enables fused Triton pair-stack, sliding-window atom attention (`window_size=128`), and token-transformer kernels. Fails closed if Triton is unavailable. | CUDA and Triton |
-| `"fused"` | Enables fused Triton pair-stack and pair-bias kernels while keeping reference PyTorch atom (`"dense"` or `"windowed"`) and token-transformer blocks. | CUDA and Triton |
+| `"auto"` (default) | Activates `"fast"` Triton kernels (with sliding-window atom attention, `window_size=128`, unless `set_atom_attention("dense")` was called) during `torch.no_grad()` CUDA inference on Ampere+ (`sm_80+`) GPUs, and falls back to autograd-safe PyTorch when gradients are enabled, on CPU, on pre-Ampere GPUs (`< sm_80`), or when Triton is unavailable. Atomic FP32 segment-mean falls back to `scatter_atom_to_token` when `torch.use_deterministic_algorithms(True)` is active. | None (Triton + Ampere+ CUDA for acceleration) |
+| `"fast"` | Enables fused Triton pair-stack, sliding-window atom attention (`window_size=128`, unless `set_atom_attention("dense")` was called), and token-transformer kernels. Fails closed if Triton is unavailable or on CUDA compute capability `< (8, 0)`. | Ampere+ CUDA (`sm_80+`) and Triton |
+| `"fused"` | Enables fused Triton pair-stack and pair-bias kernels while keeping reference PyTorch atom (`"dense"` or `"windowed"`) and token-transformer blocks. Fails closed if Triton is unavailable or on CUDA compute capability `< (8, 0)`. | Ampere+ CUDA (`sm_80+`) and Triton |
 | `"cuequivariance"` | Routes triangle multiplicative updates through NVIDIA cuEquivariance. | CUDA 13 and `cueq` extras |
 | `None` | Reference PyTorch path. | None |
 
@@ -189,12 +192,14 @@ feature extraction when the token count is at least 1,500. Pass
 
 ## Atom attention and sampling caches
 
-The atom encoders and the atom decoder attend over atoms in one of two modes:
+The atom encoders and the atom decoder attend over atoms in one of two explicit
+modes (with `"auto"` / `"fast"` Triton SWA used by default on Ampere+ CUDA
+inference before `set_atom_attention(...)` is called):
 
 | Mode | Behavior | Requirements |
 | --- | --- | --- |
-| `"dense"` (default) | Every atom attends to every atom slot. The official implementation executes this when `flash-attn` is not installed, and every parity and compliance result in this document was measured in it. | None |
-| `"windowed"` | Each atom attends to at most 64 real atoms on each side. Padded atom slots are never keys, and their output is zero. The official implementation executes this, with `window_size=(64, 64)`, when `flash-attn` is installed. | CUDA and `torch.nn.attention.varlen` |
+| `"dense"` | Explicit dense attention: every atom attends to every atom slot, even when `kernel_backend` is `"auto"` or `"fast"`. The official implementation executes this when `flash-attn` is not installed, and every release parity and compliance result in this document was measured with `set_kernel_backend(None)` in dense mode. | None |
+| `"windowed"` | Each atom attends to at most 64 real atoms on each side. Padded atom slots are never keys, and their output is zero. Under `"auto"` or `"fast"` on Ampere+ CUDA inference, prefix-masked inputs execute through the fused Triton SWA kernel and fall back to PyTorch variable-length FlashAttention for non-prefix gaps or when Triton is inactive. | CUDA and `torch.nn.attention.varlen` (plus Triton for fused SWA) |
 
 ```python
 model.set_atom_attention("windowed")
@@ -529,3 +534,20 @@ lDDT-C-alpha at least 0.97, pLDDT MAE at most 0.01, PAE MAE at most 0.5
 angstrom, pTM or ipTM error at most 0.01, and mean probability Jensen-Shannon
 divergence at most 0.002. Hard limits are 1.5 angstrom, 0.95, 0.02, 1.0
 angstrom, 0.02, and 0.005.
+
+## Pinned variant contracts
+
+Moved from AGENTS.md on 2026-10-14, unchanged.
+
+ESMFold2 experimental Fast base300M and base600M variants retain their pinned
+24-block, no-MSA contracts and backbone dimensions `960 x 30` and `1152 x 36`.
+Current Synthyra checkpoints embed trained confidence heads and return pLDDT,
+pTM, iPTM, and PAE by default. Both passed strict offline GPU reload, exact
+embedded-head identity, output range, seeded coordinate equality, and CIF
+confidence checks. Disabled confidence still produces unknown confidence. The
+original headless bases remain pinned as `confidence_training_base` at
+`a38a62ae930d157484b331c2bf4241684573adba` (300M) and
+`71c67d0b2b73dc245ea7c3cc0d0476439a882d08` (600M). The historical 300M
+single-protein comparison passed; neither that case nor current confidence
+evaluation establishes full structure-benchmark parity. Current published
+checkpoint revisions and exact identities are declared in `models.toml`.

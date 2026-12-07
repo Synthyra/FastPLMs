@@ -34,6 +34,9 @@ UNUSED_RELEASE_CONFIDENCE_KEYS: frozenset[str] = frozenset(
         "confidence_head.s_input_to_s.weight",
     }
 )
+UNUSED_RELEASE_CONFIDENCE_KEY_PATTERN: str = (
+    r"^confidence_head\.(s_norm\.(weight|bias)|s_inputs_to_single\.weight|s_input_to_s\.weight)$"
+)
 
 _HF_STATE_PREFIXES = (
     "input_embedder.",
@@ -551,6 +554,12 @@ def normalize_hf_esmfold2_config_dict(raw_config: Mapping[str, Any]) -> dict[str
     ):
         if passthrough in raw_config and raw_config[passthrough] is not None:
             normalized[passthrough] = raw_config[passthrough]
+    if (
+        "esmc_id" not in normalized
+        and normalized["lm_d_model"] == 2560
+        and normalized["lm_num_layers"] == 80
+    ):
+        normalized["esmc_id"] = "biohub/ESMC-6B"
     return normalized
 
 

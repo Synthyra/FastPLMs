@@ -396,7 +396,8 @@ def _diffusion_triton_kernels() -> dict[str, Any]:
         m_i = tl.full((block_m,), -1e30, dtype=tl.float32)
         l_i = tl.zeros((block_m,), dtype=tl.float32)
         acc = tl.zeros((block_m, head_dim), dtype=tl.float32)
-        hi = tl.minimum(tile_start + block_m + half_window, n_valid)
+        valid_limit = tl.minimum(n_valid, n_atoms)
+        hi = tl.minimum(tile_start + block_m + half_window, valid_limit)
         for j0 in range(tl.maximum(tile_start - half_window, 0), hi, block_k):
             kpos = j0 + tl.arange(0, block_k)
             k_in = kpos < hi
@@ -440,7 +441,7 @@ def _diffusion_triton_kernels() -> dict[str, Any]:
             q_base + 3 * model_dim + d_offs[None, :], mask=in_row[:, None], other=0.0
         ).to(tl.float32)
         attended = acc / tl.maximum(l_i, 1e-30)[:, None] * tl.sigmoid(gate)
-        attended = tl.where((prow < n_valid)[:, None], attended, 0.0)
+        attended = tl.where((prow < valid_limit)[:, None], attended, 0.0)
         tl.store(
             out_ptr + rows[:, None] * model_dim + head_idx * head_dim + d_offs[None, :],
             attended.to(out_ptr.type.element_ty),
@@ -700,6 +701,10 @@ def segment_mean_atom_to_token(
     """Segmented atom-to-token mean replacing expanded-index ``scatter_reduce_``."""
 
     # atom_features: (b, a, d); atom_to_token_idx: (b, a); atom_mask: (b, a) or None
+    _require(
+        not torch.are_deterministic_algorithms_enabled(),
+        "segment_mean_atom_to_token uses non-deterministic FP32 atomic_add.",
+    )
     _check_fp32_cuda_3d("atom_features", atom_features)
     batch_size, n_atoms, width = atom_features.shape
     _require(
@@ -973,6 +978,10 @@ def attention_shared_bias(
     # query, key, value: (b * s, l, d); bias: (b, h, l, l)
     bsz, seq_len, width = query.shape
     bias_batch = bias.shape[0]
+    _require(
+        bias_batch > 0 and bsz % bias_batch == 0,
+        f"query batch {bsz} is not divisible by bias batch {bias_batch}.",
+    )
     samples = bsz // bias_batch
 
     def _split_heads(proj: Tensor) -> Tensor:
