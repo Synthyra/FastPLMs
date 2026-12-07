@@ -1229,10 +1229,10 @@ generation_contract = "not_applicable"
 msa_conditioning = true
 official_golden = { metadata = "tests/goldens/esmfold2.json=sha256:60b9e8827615a73acd89ac23f13e3d0a412c17879fbf3308444546e6bbb4ff03", tensors = "tests/goldens/esmfold2.safetensors=sha256:a1a9f3b7a9f7e36ef6a7077d76fa1b1c8b5529ed42ac2cfa485797162ce866fb" }
 fast_repo = "Synthyra/ESMFold2"
-fast_revision = "cd5a0927cec585a778d983b99a8db23d2e9b281e"
+fast_revision = "3af4dc725f9c78ab211bc60455db11ba2433d148"
 fast_files = [
-  "config.json=git-sha1:67e81ff571f393f0b630cd5a22398bd84979c030",
-  "model.safetensors=sha256:138fd4350d6892b81ce6be7ff9bf5a93ae9d4d3751f46a27438a3f9f0dcefa0e",
+  "config.json=git-sha1:2c4d03b5bfd3c61c6f8552b8c6b2c37c97d41ff3",
+  "model.safetensors=sha256:c88d8d83ccff87551fd9f2e9b3e2abeafed0056a48073b4a9edb0bf1e8bcc558",
 ]
 official_repo = "biohub/ESMFold2.1"
 official_revision = "3d5aa4942daeadab5a45d5485193e59848a62100"
@@ -1250,10 +1250,10 @@ generation_contract = "not_applicable"
 msa_conditioning = false
 official_golden = { metadata = "tests/goldens/esmfold2_fast.json=sha256:659bb338be4584787faff619d1cbcb8766aece7b5facf8a84470e850299b662f", tensors = "tests/goldens/esmfold2_fast.safetensors=sha256:8da91024a2cc63984585267a18f595892ebe489b2a05c4f79a994c3ac5de2f40" }
 fast_repo = "Synthyra/ESMFold2-Fast"
-fast_revision = "407875bfcaa42552bfcb25acd67ee1888b790170"
+fast_revision = "92fc7c31236b21c646dd954873e906b30258d308"
 fast_files = [
-  "config.json=git-sha1:62ccca15a416a5dcbd02cd6ce161f432c7b4de58",
-  "model.safetensors=sha256:60ca19f2898188beba92944365f7b909efd9c99212f5018af75cc47cd9a6184a",
+  "config.json=git-sha1:6e0f5417a01096e18b01070d4f5add1b905d1153",
+  "model.safetensors=sha256:f0806aae7a776440d303e84a1717783d969e8b5d03ce0ce6db9f39b1dc2711d0",
 ]
 official_repo = "biohub/ESMFold2.1-Fast"
 official_revision = "73e24c78cc3e437bb9b151a80abd375f24030c60"
