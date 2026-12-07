@@ -222,15 +222,31 @@ def test_a_folded_protein_is_exported_as_mmcif_or_pdb_text_and_files(model, tmp_
     assert direct_cif == cif and direct_pdb == pdb
 
 
-def test_kernel_backends_that_are_not_installed_are_refused_before_any_module_changes(model):
-    model.set_kernel_backend(None)
+def test_kernel_backends_that_are_not_installed_are_refused_before_any_module_changes(
+    model, monkeypatch: pytest.MonkeyPatch
+):
+    from fastplms.models.esmfold2 import modeling_esmfold2_common as common
 
+    assert model._kernel_backend == "auto"
+    model.set_kernel_backend(None)
     assert model._kernel_backend is None
-    with pytest.raises(RuntimeError, match="does not bundle"):
-        model.set_kernel_backend("fused")
+
+    monkeypatch.setattr(common, "TRITON_KERNELS_AVAILABLE", False)
+    for backend in ("fused", "fast"):
+        with pytest.raises(RuntimeError, match="requires Triton"):
+            model.set_kernel_backend(backend)
     with pytest.raises(ValueError, match="backend must be one of"):
         model.set_kernel_backend("nonsense")
     assert model._kernel_backend is None
+
+    model.set_kernel_backend("auto")
+    assert model._kernel_backend == "auto"
+    model.set_memory_mode("big")
+    assert model._memory_mode == "big"
+    model.set_memory_mode(None)
+    assert model._memory_mode is None
+    with pytest.raises(ValueError, match="memory mode"):
+        model.set_memory_mode("unsupported")
 
 
 def test_chunk_sizes_reach_the_trunks_the_confidence_head_and_the_msa_encoder():

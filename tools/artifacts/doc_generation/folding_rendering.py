@@ -89,6 +89,20 @@ def _esmfold2_folding_speed_section(spec: ModelSpec, root: Path | None) -> str:
         if not isinstance(evidence, dict):
             raise ValueError(f"Folding evidence must be a JSON object: {FOLDING_COST_EVIDENCE}")
         table = _folding_cost_table(spec, evidence)
+    triton_and_release_note = (
+        "On CUDA compute capability 8.0+ GPUs in inference mode, `kernel_backend=\"auto\"`\n"
+        "(the default) enables self-contained Triton pair and sliding-window atom kernels;\n"
+        "call `model.set_kernel_backend(None)` for pure PyTorch execution, or\n"
+        "`model.set_atom_attention(\"dense\")` to force dense atom attention."
+    )
+    if spec.official.repo_id.startswith("biohub/ESMFold2.1"):
+        triton_and_release_note += (
+            f"\n\nThis checkpoint ships converted `{spec.official.repo_id}` weights with\n"
+            "`config.json` defaults `num_loops=20` and `structure_head.inference_num_steps=68`\n"
+            "(`model.fold(...)` still defaults to `num_loops=3` and `num_sampling_steps=50`\n"
+            "unless overridden). The prior ESMFold2 2.0 release remains pinned at the `v2.0`\n"
+            "Hugging Face tag."
+        )
     return f"""\
 ## Folding speed settings
 
@@ -98,7 +112,7 @@ configuration.
 
 ```python
 model.set_chunk_size(None)            # unchunked pair updates
-model.set_atom_attention("windowed")  # the official flash-attn atom window, through PyTorch
+model.set_atom_attention("windowed")  # the official flash-attn atom window, through PyTorch or Triton
 ```
 
 `set_chunk_size(None)` removes the row chunking of the pair-update blocks, which
@@ -110,5 +124,7 @@ CUDA and changes numerical output, within sampling spread on the measured
 panel. The
 [ESMFold2 guide](https://github.com/Synthyra/FastPLMs/blob/main/docs/esmfold2.md#measured-folding-cost)
 records the conditions, the dense-versus-windowed comparison, and the figure.
+
+{triton_and_release_note}
 
 {table}"""

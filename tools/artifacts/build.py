@@ -1479,6 +1479,15 @@ def _apply_artifact_config_contract(spec: ModelSpec, config: dict[str, Any]) -> 
             }
         )
     if spec.family.id == "esmfold2":
+        from fastplms.models.esmfold2.esmfold2_checkpoint_layout import (
+            is_hf_esmfold2_config_dict,
+            normalize_hf_esmfold2_config_dict,
+        )
+
+        if is_hf_esmfold2_config_dict(config):
+            normalized_config = normalize_hf_esmfold2_config_dict(config)
+            config.clear()
+            config.update(normalized_config)
         if spec.msa_conditioning is None:
             raise ArtifactError(
                 f"ESMFold2 checkpoint {spec.id!r} has no MSA-conditioning contract."

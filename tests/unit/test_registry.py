@@ -647,8 +647,8 @@ def test_esmfold2_support_is_exactly_the_approved_six() -> None:
     registry = load_model_registry()
     family = registry.by_family("esmfold2")[0].family
     assert {model.official.repo_id for model in registry.by_family("esmfold2")} == {
-        "biohub/ESMFold2",
-        "biohub/ESMFold2-Fast",
+        "biohub/ESMFold2.1",
+        "biohub/ESMFold2.1-Fast",
         "biohub/ESMFold2-Experimental-Fast-base300M-step1500k",
         "biohub/ESMFold2-Experimental-Fast-base600M-step1500k",
         "biohub/ESMFold2-Experimental-Cutoff2025",

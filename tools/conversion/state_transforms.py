@@ -365,6 +365,31 @@ def _esmfold(
     return transformed
 
 
+def _esmfold2(
+    state: Mapping[str, torch.Tensor],
+    expected_keys: frozenset[str] | None,
+) -> StateDict:
+    """Map Biohub HF ESMFold2.1 tensors into native FastPLMs keys or pass native state through."""
+
+    # state: (...) one tensor per parameter name, checkpoint-defined shapes
+    from fastplms.models.esmfold2.esmfold2_checkpoint_layout import (
+        hf_esmfold2_state_dict_to_native,
+    )
+
+    if not state:
+        raise StateTransformError("A checkpoint state dictionary cannot be empty.")
+    try:
+        mapped = hf_esmfold2_state_dict_to_native(state)  # (...)
+    except ValueError as error:
+        raise StateTransformError(str(error)) from error
+    transformed: StateDict = {
+        key: _clone_tensor(key, value)  # (...)
+        for key, value in sorted(mapped.items())
+    }
+    _validate_expected(transformed, expected_keys)
+    return transformed
+
+
 _TRANSFORMS: dict[str, Transform] = {
     "identity": _identity,
     "esm2_hf_to_fastplms_v1": _esm2,
@@ -376,6 +401,7 @@ _TRANSFORMS: dict[str, Transform] = {
     "ankh_t5_to_fastplms_v1": _ankh_t5,
     "boltz2_inference_core_v1": _boltz2,
     "esmfold_meta_to_fastplms_v1": _esmfold,
+    "esmfold2_to_fastplms_v1": _esmfold2,
 }
 
 

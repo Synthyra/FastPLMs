@@ -11,6 +11,7 @@ from torch import Tensor
 from ..classification_probe import SequenceClassificationProbe, TokenClassificationProbe
 from .configuration_esmfold2 import ESMFold2Config
 from .embedding import _TOKEN_TO_ID, _VALID_RESIDUES, _encode_single_chain
+from .esmfold2_checkpoint_layout import UNUSED_RELEASE_CONFIDENCE_KEY_PATTERN
 from .esmfold2_constants_esm3 import SEQUENCE_PAD_TOKEN
 from .modeling_esmfold2 import ESMFold2Model
 from .modeling_esmfold2_experimental import ESMFold2ExperimentalModel
@@ -24,7 +25,10 @@ class _ESMFold2ClassificationMixin:
     """Run a task probe on the checkpoint-owned ESMC sequence projection."""
 
     _classifier_config_type = ""
-    _keys_to_ignore_on_load_unexpected: list[str] = [r"\._extra_state$"]
+    _keys_to_ignore_on_load_unexpected: list[str] = [
+        r"\._extra_state$",
+        UNUSED_RELEASE_CONFIDENCE_KEY_PATTERN,
+    ]
 
     def _initialize_classifier(self, classifier: nn.Module) -> None:
         self.requires_grad_(False)

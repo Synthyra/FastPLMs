@@ -46,6 +46,12 @@ except ModuleNotFoundError as error:
 from .attention import ESMFold2AttentionMixin
 from .configuration_esmfold2 import ESMFold2Config, normalize_esmc_id
 from .embedding import ESMFold2EmbeddingMixin
+from .esmfold2_checkpoint_layout import (
+    DEFAULT_ESMFOLD2_FAST_MODEL_ID,
+    DEFAULT_ESMFOLD2_MODEL_ID,
+    UNUSED_RELEASE_CONFIDENCE_KEY_PATTERN,
+    load_hf_esmfold2_native_state_dict,
+)
 from .esmfold2_constants_esm3 import (
     SEQUENCE_BOS_TOKEN,
     SEQUENCE_EOS_TOKEN,
@@ -55,10 +61,17 @@ from .esmfold2_constants_esm3 import (
     SEQUENCE_STANDARD_AA_MIN_TOKEN,
     SEQUENCE_VOCAB,
 )
+from .esmfold2_kernels_pair import (
+    triangle_multiplicative_update_with_residual as _fused_trimul_with_residual,
+)
 from .modeling_esmfold2_common import (
+    BACKEND_AUTO,
+    BACKEND_FAST,
+    BACKEND_FUSED,
     CHAR_VOCAB_SIZE,
     DEFAULT_MAX_INFERENCE_SIGMA,
     MAX_ATOMIC_NUMBER,
+    MEMORY_MODE_BIG,
     MSA_CONDITIONING_INPUT_NAMES,
     NUM_RES_TYPES,
     DiffusionStructureHead,
@@ -71,19 +84,26 @@ from .modeling_esmfold2_common import (
     RowAttentionPooling,
     SWA3DRoPEAttention,
     SwiGLUMLP,
+    TriangleMultiplicativeBlock,
     TriangleMultiplicativeUpdate,
     _categorical_mean,
     _compute_intra_token_idx,
+    _fused_active,
     compute_lm_hidden_states,
     gather_rep_atom_coords,
     gather_token_to_atom,
     maybe_apply_msa_column_masking,
     maybe_subsample_msa,
+    row_bands,
     validate_atom_attention,
     validate_kernel_backend,
+    validate_memory_mode,
     validate_msa_conditioning_inputs,
     validate_prepared_auxiliary_inputs,
 )
+
+_UNSET_MODEL_PATH: Any = object()
+_ESMC_OFFLOAD_MIN_TOKENS = 1500
 
 _ESMC_FP8_LINEAR_SUFFIX = ".attn.out_proj"
 _ESMC_FP8_EXPECTED_PROJECTIONS = 80
@@ -579,14 +599,11 @@ class ConfidenceHead(nn.Module):
         self.register_buffer("boundaries", boundaries)  # (distogram_bins - 1,)
         self.dist_bin_pairwise_embed = nn.Embedding(ch.distogram_bins, d_pair)
 
-        self.s_norm = nn.LayerNorm(d_single)
-        self.s_inputs_to_single = nn.Linear(d_inputs, d_single, bias=False)
         self.s_to_z = nn.Linear(d_inputs, d_pair, bias=False)
         self.s_to_z_transpose = nn.Linear(d_inputs, d_pair, bias=False)
         self.s_to_z_prod_in1 = nn.Linear(d_inputs, d_pair, bias=False)
         self.s_to_z_prod_in2 = nn.Linear(d_inputs, d_pair, bias=False)
         self.s_to_z_prod_out = nn.Linear(d_pair, d_pair, bias=False)
-        self.s_input_to_s = nn.Linear(d_inputs, d_single, bias=False)
         self.s_inputs_norm = nn.LayerNorm(d_inputs)
         self.z_norm = nn.LayerNorm(d_pair)
 
@@ -909,12 +926,19 @@ class ESMFold2Model(
       pair transition) at this token-axis chunk. Default 64: fits
       l approximately 2k on an 80 GB GPU. Pass ``None`` for faster inference
       when l is below 600.
-    * ``model.set_kernel_backend(None | "fused" | "cuequivariance")``:
-      select kernel backend (None = reference path).
+    * ``model.set_kernel_backend(None | "auto" | "fused" | "fast" | "cuequivariance")``:
+      select kernel backend (``"auto"`` by default: uses self-contained Triton
+      ``"fast"`` kernels on CUDA inference and falls back to PyTorch on CPU or
+      when gradients are enabled; ``None`` forces the reference path).
+    * ``model.set_memory_mode(None | "big")``: enable row-banded pair ops and
+      ESMC CPU offload at >= 1,500 tokens on a single GPU.
     """
 
     config_class = ESMFold2Config
-    _keys_to_ignore_on_load_unexpected: ClassVar[list[str]] = [r"\._extra_state$"]
+    _keys_to_ignore_on_load_unexpected: ClassVar[list[str]] = [
+        r"\._extra_state$",
+        UNUSED_RELEASE_CONFIDENCE_KEY_PATTERN,
+    ]
 
     def __init__(self, config: ESMFold2Config) -> None:
         super().__init__(config)
@@ -950,7 +974,8 @@ class ESMFold2Model(
         )
         self._ttt_lm_head: nn.Module | None = None
         self._esmfold2_input_builder: Any | None = None
-        self._kernel_backend: str | None = None
+        self._kernel_backend: str | None = BACKEND_AUTO
+        self._memory_mode: str | None = None
 
         pf = config.folding_trunk
         self.folding_trunk = FoldingTrunk(n_layers=pf.n_layers, d_pair=d_pair, expansion_ratio=4)
@@ -994,6 +1019,7 @@ class ESMFold2Model(
             )
 
         self.post_init()
+        self.set_kernel_backend(BACKEND_AUTO)
         self._register_state_dict_hook(_drop_transient_esmc_state)
         self.init_ttt({"lora_target_replace_module": "MultiHeadAttention"})
 
@@ -1186,9 +1212,19 @@ class ESMFold2Model(
 
     @classmethod
     def from_pretrained(
-        cls, pretrained_model_name_or_path, *args, load_esmc: bool = True, **kwargs
+        cls,
+        pretrained_model_name_or_path: Any = _UNSET_MODEL_PATH,
+        *args: Any,
+        load_esmc: bool = True,
+        **kwargs: Any,
     ):
-        if cls is ESMFold2Model and "config" not in kwargs:
+        if pretrained_model_name_or_path is _UNSET_MODEL_PATH:
+            pretrained_model_name_or_path = DEFAULT_ESMFOLD2_MODEL_ID
+        if (
+            cls is ESMFold2Model
+            and "config" not in kwargs
+            and pretrained_model_name_or_path is not None
+        ):
             config = ESMFold2Config.from_pretrained(pretrained_model_name_or_path, **kwargs)
             if config.type == "experimental":
                 raise ValueError(
@@ -1201,7 +1237,20 @@ class ESMFold2Model(
         esmc_precision = kwargs.pop("esmc_precision", None)
         local_files_only = bool(kwargs.get("local_files_only", False))
         output_loading_info = bool(kwargs.get("output_loading_info", False))
-        loaded = super().from_pretrained(pretrained_model_name_or_path, *args, **kwargs)
+        load_source = pretrained_model_name_or_path
+        if load_source is not None and "state_dict" not in kwargs:
+            native_state = load_hf_esmfold2_native_state_dict(
+                load_source,
+                revision=kwargs.get("revision"),
+                subfolder=str(kwargs.get("subfolder", "")),
+                cache_dir=kwargs.get("cache_dir"),
+                local_files_only=local_files_only,
+                token=kwargs.get("token"),
+            )
+            if native_state is not None:
+                kwargs["state_dict"] = native_state
+                load_source = None
+        loaded = super().from_pretrained(load_source, *args, **kwargs)
         if output_loading_info:
             model, loading_info = loaded
         else:
@@ -1218,30 +1267,44 @@ class ESMFold2Model(
         """Select kernel backend.
 
         Args:
-            backend: ``None`` (reference path), ``"fused"`` (requires the
-                unavailable source-built Triton bundle), or
-                ``"cuequivariance"`` (requires the ``structure,cueq`` extras
-                on a supported Linux CUDA 13 host).
+            backend: ``"auto"`` (default: uses self-contained Triton ``"fast"``
+                kernels on CUDA inference and falls back to PyTorch on CPU or
+                when gradients are enabled), ``None`` (reference PyTorch path),
+                ``"fused"`` (exact-algorithm Triton pair/bias kernels),
+                ``"fast"`` (full Triton pair + SWA atom + DiT kernels), or
+                ``"cuequivariance"`` (requires ``structure,cueq`` on Linux CUDA 13).
         """
         validate_kernel_backend(backend)
+        self.inputs_embedder.set_kernel_backend(backend)
         self.folding_trunk.set_kernel_backend(backend)
         if self.lm_encoder is not None:
             self.lm_encoder.set_kernel_backend(backend)
         self.parcae_coda.set_kernel_backend(backend)
         self.confidence_head.set_kernel_backend(backend)
         self.structure_head.set_kernel_backend(backend)
+        if self.msa_encoder is not None:
+            self.msa_encoder.set_kernel_backend(backend)
         self._kernel_backend = backend
+
+    def set_memory_mode(self, mode: str | None) -> None:
+        """Select single-GPU memory mode (``None`` or ``"big"``)."""
+
+        validate_memory_mode(mode)
+        self._memory_mode = mode
+        self.structure_head.set_memory_mode(mode)
 
     def set_atom_attention(self, mode: str) -> None:
         """Select how atoms attend to each other in the atom encoders and decoder.
 
         Args:
-            mode: ``"dense"`` (default) lets every atom attend to every atom slot,
-                as the official model does without flash-attn. ``"windowed"``
-                restricts each atom to 64 real neighbors on each side through
-                PyTorch's variable-length FlashAttention, as the official model
-                does with flash-attn. It needs CUDA, costs linear rather than
-                quadratic memory in the atom count, and changes numerical output.
+            mode: ``"dense"`` forces every atom to attend to every atom slot
+                (disabling windowed Triton SWA even under ``"auto"`` or
+                ``"fast"``). ``"windowed"`` restricts each atom to 64 real
+                neighbors on each side, using the fused Triton SWA kernel when
+                ``"auto"`` or ``"fast"`` is active and PyTorch's
+                variable-length FlashAttention otherwise. Before this method is
+                called, ``"auto"`` and ``"fast"`` default to Triton SWA on
+                Ampere+ CUDA inference while PyTorch paths use dense attention.
         """
         validate_atom_attention(mode)
         for module in self.modules():
@@ -1254,9 +1317,17 @@ class ESMFold2Model(
         ``mode='fixed_seqlen'`` recompiles per l; ``'dynamic_seqlen'`` compiles
         once.
 
-        Does NOT stack with our Triton kernels: call ``set_kernel_backend(None)``
-        before compiling.
+        Does NOT stack with Triton kernels: ``"auto"`` is switched to ``None``
+        automatically, while an explicit ``"fused"`` or ``"fast"`` backend
+        raises until ``set_kernel_backend(None)`` is called.
         """
+        if self._kernel_backend == BACKEND_AUTO:
+            self.set_kernel_backend(None)
+        elif self._kernel_backend in (BACKEND_FUSED, BACKEND_FAST):
+            raise RuntimeError(
+                f"apply_torch_compile does not stack with backend={self._kernel_backend!r}; "
+                "call set_kernel_backend(None) before compiling."
+            )
         if dynamic is None:
             dynamic = mode == "dynamic_seqlen"
         kwargs: dict = {"dynamic": dynamic}
@@ -1310,6 +1381,8 @@ class ESMFold2Model(
             )
         if self._esmc is None:
             raise RuntimeError("ESMFold2 requires load_esmc=True for LM feature extraction.")
+        if self.device.type == "cuda" and next(self._esmc.parameters()).device != self.device:
+            self._esmc.to(self.device)
         # Transformer Engine FP8 kernels require l to be a multiple of 16.
         pad_to = 16 if self._esmc_fp8 else None
         with _lm_precision_context(self._esmc_precision_status.resolved, self.device):
@@ -1584,17 +1657,46 @@ class ESMFold2Model(
                 atom_to_token=atom_to_token,
             )  # (b, l, d_inputs)
 
-            z_init = self.z_init_1(x_inputs).unsqueeze(2) + self.z_init_2(x_inputs).unsqueeze(1)  # (b, l, l, d_pair)
+            if self._memory_mode == MEMORY_MODE_BIG:
+                z1 = self.z_init_1(x_inputs)  # (b, l, d_pair)
+                z2 = self.z_init_2(x_inputs)  # (b, l, d_pair)
+                batch_sz, seq_len_l, d_pair_val = z1.shape
+                relative_position_encoding = torch.empty(
+                    (batch_sz, seq_len_l, seq_len_l, d_pair_val),
+                    device=z1.device,
+                    dtype=z1.dtype,
+                )  # (b, l, l, d_pair)
+                token_bonds_encoding = torch.empty_like(relative_position_encoding)  # (b, l, l, d_pair)
+                z_init = torch.empty_like(relative_position_encoding)  # (b, l, l, d_pair)
+                for lo, hi in row_bands(seq_len_l):
+                    rel_band = self.rel_pos.forward_rows(
+                        residue_index=residue_index,
+                        asym_id=asym_id,
+                        sym_id=sym_id,
+                        entity_id=entity_id,
+                        token_index=token_index,
+                        lo=lo,
+                        hi=hi,
+                    )  # (b, r_band, l, d_pair)
+                    relative_position_encoding[:, lo:hi] = rel_band  # (b, r_band, l, d_pair)
+                    bonds_band = self.token_bonds(token_bonds[:, lo:hi].float())  # (b, r_band, l, d_pair)
+                    token_bonds_encoding[:, lo:hi] = bonds_band  # (b, r_band, l, d_pair)
+                    z_init[:, lo:hi] = (
+                        z1[:, lo:hi].unsqueeze(2) + z2.unsqueeze(1) + rel_band + bonds_band
+                    )  # (b, r_band, l, d_pair)
+                del z1, z2
+            else:
+                z_init = self.z_init_1(x_inputs).unsqueeze(2) + self.z_init_2(x_inputs).unsqueeze(1)  # (b, l, l, d_pair)
 
-            relative_position_encoding = self.rel_pos(
-                residue_index=residue_index,
-                asym_id=asym_id,
-                sym_id=sym_id,
-                entity_id=entity_id,
-                token_index=token_index,
-            )  # (b, l, l, d_pair)
-            token_bonds_encoding = self.token_bonds(token_bonds.float())  # (b, l, l, d_pair)
-            z_init = z_init + relative_position_encoding + token_bonds_encoding  # (b, l, l, d_pair)
+                relative_position_encoding = self.rel_pos(
+                    residue_index=residue_index,
+                    asym_id=asym_id,
+                    sym_id=sym_id,
+                    entity_id=entity_id,
+                    token_index=token_index,
+                )  # (b, l, l, d_pair)
+                token_bonds_encoding = self.token_bonds(token_bonds.float())  # (b, l, l, d_pair)
+                z_init = z_init + relative_position_encoding + token_bonds_encoding  # (b, l, l, d_pair)
 
             if lm_hidden_states is None and input_ids is not None and self._esmc is not None:
                 lm_hidden_states = self._compute_lm_hidden_states(
@@ -1606,6 +1708,14 @@ class ESMFold2Model(
                     lm_mask_pct=(self.config.lm_mask_pct if lm_mask_pct is None else lm_mask_pct),
                     verbose=verbose,
                 )  # (b, l, n_states, d_lm)
+                if (
+                    self._memory_mode == MEMORY_MODE_BIG
+                    and tok_mask.shape[1] >= _ESMC_OFFLOAD_MIN_TOKENS
+                    and not self._esmc_fp8
+                    and self.device.type == "cuda"
+                ):
+                    self._esmc.to("cpu")
+                    torch.cuda.empty_cache()
             lm_z: Tensor | None = None  # (b, l, l, d_pair) or None
             if lm_hidden_states is not None:
                 lm_z = self.language_model(lm_hidden_states.detach())  # (b, l, l, d_pair) or None
@@ -1654,7 +1764,17 @@ class ESMFold2Model(
             z = self.parcae_coda(z, pair_attention_mask=pair_mask)  # (b, l, l, d_pair)
 
             z = z.float()  # (b, l, l, d_pair)
-        distogram_logits = self.distogram_head(z + z.transpose(-2, -3))  # (b, l, l, n_distogram_bins)
+        if self._memory_mode == MEMORY_MODE_BIG:
+            batch_d, seq_d = z.shape[0], z.shape[1]
+            n_disto_bins = self.distogram_head.out_features
+            distogram_logits = torch.empty(
+                (batch_d, seq_d, seq_d, n_disto_bins), device=z.device, dtype=z.dtype
+            )  # (b, l, l, n_distogram_bins)
+            for lo, hi in row_bands(seq_d):
+                sym_band = z[:, lo:hi] + z[:, :, lo:hi].transpose(-2, -3)  # (b, r_band, l, d_pair)
+                distogram_logits[:, lo:hi] = self.distogram_head(sym_band)  # (b, r_band, l, n_distogram_bins)
+        else:
+            distogram_logits = self.distogram_head(z + z.transpose(-2, -3))  # (b, l, l, n_distogram_bins)
 
         structure_output = self.structure_head.sample(
             z_trunk=z,
@@ -2056,6 +2176,13 @@ class MSAEncoderBlock(nn.Module):
         self.tri_mul_out = TriangleMultiplicativeUpdate(dim=d_pair, _outgoing=True)
         self.tri_mul_in = TriangleMultiplicativeUpdate(dim=d_pair, _outgoing=False)
         self.pair_transition = PairTransition(d_pair, expansion_ratio=4)
+        self._kernel_backend: str | None = None
+
+    def set_kernel_backend(self, backend: str | None) -> None:
+        validate_kernel_backend(backend)
+        self.tri_mul_out.set_kernel_backend(backend)
+        self.tri_mul_in.set_kernel_backend(backend)
+        self._kernel_backend = backend
 
     def set_chunk_size(self, chunk_size: int | None) -> None:
         self.outer_product_mean.set_chunk_size(chunk_size)
@@ -2064,6 +2191,38 @@ class MSAEncoderBlock(nn.Module):
         if not self.is_final_block:
             self.msa_transition.set_chunk_size(chunk_size)
         self.pair_transition.set_chunk_size(chunk_size)
+
+    def _fused_trimul_step(
+        self,
+        pair: Tensor,
+        direction: str,
+        pair_attention_mask: Tensor,
+    ) -> Tensor:
+        # pair: (b, l, l, d_pair) bf16; pair_attention_mask: (b, l, l)
+        tri = self.tri_mul_out if direction == "outgoing" else self.tri_mul_in
+        engine = tri._engine
+        p_in_weight, g_in_weight = engine.split_kernel_weights()  # each (2 * d_pair, d_pair)
+
+        def _bf16(weight: Tensor) -> Tensor:
+            # weight: (...)
+            return weight if weight.dtype == torch.bfloat16 else weight.to(torch.bfloat16)  # (...)
+
+        return _fused_trimul_with_residual(
+            pair,
+            direction,
+            residual=pair,
+            drop_mask=None,
+            norm_in_weight=_bf16(engine.norm_start.weight),
+            norm_in_bias=_bf16(engine.norm_start.bias),
+            p_in_weight=_bf16(p_in_weight),
+            g_in_weight=_bf16(g_in_weight),
+            norm_out_weight=_bf16(engine.norm_mix.weight),
+            norm_out_bias=_bf16(engine.norm_mix.bias),
+            p_out_weight=_bf16(engine.proj_emit.weight),
+            g_out_weight=_bf16(engine.proj_gate.weight),
+            mask=pair_attention_mask,
+            eps=1e-5,
+        )  # (b, l, l, d_pair)
 
     def forward(
         self,
@@ -2077,8 +2236,12 @@ class MSAEncoderBlock(nn.Module):
         if not self.is_final_block:
             m = m + self.msa_pair_weighted_averaging(m, pair, pair_attention_mask)  # (b, l, m_depth, d_msa)
             m = m + self.msa_transition(m)  # (b, l, m_depth, d_msa)
-        pair = pair + self.tri_mul_out(pair, mask=pair_attention_mask)  # (b, l, l, d_pair)
-        pair = pair + self.tri_mul_in(pair, mask=pair_attention_mask)  # (b, l, l, d_pair)
+        if _fused_active(self, pair) and pair.dtype == torch.bfloat16:
+            pair = self._fused_trimul_step(pair, "outgoing", pair_attention_mask)  # (b, l, l, d_pair)
+            pair = self._fused_trimul_step(pair, "incoming", pair_attention_mask)  # (b, l, l, d_pair)
+        else:
+            pair = pair + self.tri_mul_out(pair, mask=pair_attention_mask)  # (b, l, l, d_pair)
+            pair = pair + self.tri_mul_in(pair, mask=pair_attention_mask)  # (b, l, l, d_pair)
         pair = pair + self.pair_transition(pair)  # (b, l, l, d_pair)
         return m, pair  # (b, l, m_depth, d_msa), (b, l, l, d_pair)
 
@@ -2112,6 +2275,10 @@ class MSAEncoder(nn.Module):
                 for i in range(n_layers)
             ]
         )
+
+    def set_kernel_backend(self, backend: str | None) -> None:
+        for block in self.blocks:
+            cast(MSAEncoderBlock, block).set_kernel_backend(backend)
 
     def set_chunk_size(self, chunk_size: int | None) -> None:
         for block in self.blocks:

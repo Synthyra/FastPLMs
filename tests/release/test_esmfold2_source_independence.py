@@ -70,6 +70,9 @@ ORIGINAL_RUNTIME_MODULES = frozenset(
         "attention.py",
         "confidence_checkpoint.py",
         "embedding.py",
+        "esmfold2_checkpoint_layout.py",
+        "esmfold2_kernels_diffusion.py",
+        "esmfold2_kernels_pair.py",
         "modeling_esmfold2_classification.py",
     }
 )
